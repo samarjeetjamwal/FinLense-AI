@@ -1,0 +1,8 @@
+{
+  "name": "FinLens AI",
+  "description": "Institutional-grade financial statement generator, trial balance ingestion engine, ratio analysis suite, marginal costing simulator, and CFO-grade AI insights workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
