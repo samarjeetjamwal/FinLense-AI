@@ -194,3 +194,45 @@ test('Edge cases: empty trial balance and zero-debt/zero-revenue inputs never pr
   }
   assert.equal(emptyPkg.altmanZ.zone, 'N/A');
 });
+
+test('extractTabularPdfText preserves table columns from digital Trial Balance PDFs for instant parsing', async () => {
+  const { jsPDF } = await import('jspdf');
+  const { default: autoTable } = await import('jspdf-autotable');
+  const { extractTabularPdfText } = await import('./pdfExtractor');
+
+  const doc = new jsPDF({ unit: 'pt', format: 'a4' });
+  doc.setFontSize(13);
+  doc.text('Himalaya Precision Exports Pvt Ltd', 40, 42);
+  doc.setFontSize(10);
+  doc.text('Trial Balance FY 2025-26 (INR)', 40, 58);
+
+  autoTable(doc, {
+    startY: 74,
+    head: [['Code', 'Account Name', 'Debit', 'Credit']],
+    body: [
+      ['1010', 'Cash & Bank Balances', '350,000', '0'],
+      ['1020', 'Trade Receivables', '220,000', '0'],
+      ['1510', 'Plant & Machinery', '680,000', '0'],
+      ['2010', 'Trade Payables', '0', '180,000'],
+      ['3010', 'Share Capital', '0', '500,000'],
+      ['4010', 'Export Sales Revenue', '0', '1,250,000'],
+      ['5020', 'Direct Material Purchases', '470,000', '0'],
+      ['6110', 'Salaries & Administration', '210,000', '0'],
+      ['Total', 'Grand Total', '1,930,000', '1,930,000'],
+    ],
+  });
+
+  const pdfBytes = new Uint8Array(doc.output('arraybuffer'));
+  const extracted = await extractTabularPdfText(pdfBytes);
+  assert.equal(extracted.hasTextLayer, true);
+  assert.equal(extracted.pageCount, 1);
+
+  const parsed = parsePlainTextTrialBalance(extracted.text);
+  assert.equal(parsed.lines.length, 8);
+  assert.equal(parsed.detectedCurrencyCode, 'INR');
+  const rec = computeReconciliation(parsed.lines);
+  assert.equal(rec.isBalanced, true);
+  assert.equal(rec.totalDebits, 1930000);
+  assert.equal(rec.totalCredits, 1930000);
+});
+

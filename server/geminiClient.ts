@@ -57,6 +57,57 @@ function getAiClient(config?: GeminiRuntimeConfig): GoogleGenAI {
   });
 }
 
+function resolveThinkingLevel(modelName: string): ThinkingLevel {
+  const lower = modelName.toLowerCase();
+  if (lower.includes('flash-lite')) {
+    return ThinkingLevel.MINIMAL;
+  }
+  return ThinkingLevel.LOW;
+}
+
+function formatGeminiError(err: unknown): Error {
+  const raw = err instanceof Error ? err.message : String(err ?? 'AI request failed.');
+  if (/\b524\b|error code:\s*524/i.test(raw)) {
+    return new Error(
+      'The AI extraction request timed out at Cloudflare (HTTP 524 — 100-second limit). Digital PDFs are now parsed directly in your browser; for large scanned PDFs, try splitting the PDF into fewer pages, uploading a screenshot/image per page, or exporting to Excel/CSV.'
+    );
+  }
+  if (/\b504\b|DEADLINE_EXCEEDED|timed?\s*out/i.test(raw)) {
+    return new Error(
+      'The AI service took too long to respond (timeout). Please retry, or upload the Trial Balance as Excel (.xlsx) or CSV for instant parsing.'
+    );
+  }
+  if (/API_KEY_INVALID|PERMISSION_DENIED|\b403\b/i.test(raw)) {
+    return new Error(
+      'Gemini API key was rejected (403). Please verify your GEMINI_API_KEY in Cloudflare Pages Settings > Variables and Secrets (or AI Studio Settings > Secrets).'
+    );
+  }
+  if (/RESOURCE_EXHAUSTED|\b429\b/i.test(raw)) {
+    return new Error(
+      'Gemini API rate limit or quota reached (429). Wait a moment and retry, or check your Google AI Studio API quota.'
+    );
+  }
+  return err instanceof Error ? err : new Error(raw);
+}
+
+async function generateStreamedText(
+  ai: GoogleGenAI,
+  params: Parameters<GoogleGenAI['models']['generateContentStream']>[0]
+): Promise<string> {
+  try {
+    const stream = await ai.models.generateContentStream(params);
+    let combined = '';
+    for await (const chunk of stream) {
+      if (chunk.text) {
+        combined += chunk.text;
+      }
+    }
+    return combined.trim();
+  } catch (err: unknown) {
+    throw formatGeminiError(err);
+  }
+}
+
 function sanitizeCategory(raw: string, fallback: AccountCategory): AccountCategory {
   const match = ACCOUNT_CATEGORIES.find(
     (c) => c.toLowerCase() === String(raw || '').trim().toLowerCase()
@@ -92,16 +143,12 @@ export async function extractTrialBalanceWithGemini(
   const ai = getAiClient(runtimeConfig);
   const modelName = resolveModelName(runtimeConfig);
 
-  const promptText = `You are a Principal Chartered Accountant & IFRS 18 Specialist.
-Extract EVERY account row from the provided Trial Balance document/image/text.
+  const promptText = `Extract EVERY ledger account row from this Trial Balance as fast, accurate JSON.
 Rules:
-1. Ignore header rows, subtotal rows, and Grand Total rows.
-2. Extract accountCode (if present, else ""), accountName, debit (non-negative number, 0 if credit), credit (non-negative number, 0 if debit), and optional priorDebit / priorCredit if comparative period columns exist.
-3. Convert Indian numbering (e.g., 12,34,567), parentheses negatives, and Dr/Cr suffixes into clean positive numeric debit or credit columns.
-4. Classify each account into one of the exact 9 IFRS categories:
-   "Revenue", "Direct Costs / COGS", "Indirect Operating Expenses", "Finance Costs", "Non-Current Assets", "Current Assets", "Equity", "Non-Current Liabilities", "Current Liabilities"
-5. Tag expense accounts' costBehavior as "Fixed", "Variable", or "Semi-Variable" (and "N/A" for Balance Sheet & Revenue items).
-6. Also detect companyName, reportingPeriod, currencySymbol (e.g. "$", "₹", "€", "KSh", "£"), and currencyCode (e.g. "USD", "INR", "EUR", "KES", "GBP").`;
+1. Skip headers, section subtotals, and Grand Total rows.
+2. Output accountCode ("" if absent), accountName, debit (positive number or 0), credit (positive number or 0), and priorDebit / priorCredit only if comparative columns exist.
+3. Convert Indian comma formatting (12,34,567), parentheses negatives, and Dr/Cr suffixes into positive numeric debit or credit values.
+4. Detect companyName, reportingPeriod, currencySymbol (e.g. "$", "₹", "€", "KSh", "£"), and currencyCode (e.g. "USD", "INR", "EUR", "KES", "GBP") only if visibly present in the document.`;
 
   const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
 
@@ -116,48 +163,47 @@ Rules:
 
   parts.push({
     text: params.rawText
-      ? `${promptText}\n\nDocument (${params.fileName ?? 'raw text'}):\n${params.rawText.slice(0, 45000)}`
+      ? `${promptText}\n\nDocument (${params.fileName ?? 'raw text'}):\n${params.rawText.slice(0, 60000)}`
       : `${promptText}\n\nSource File: ${params.fileName ?? 'Uploaded Document'}`,
   });
 
-  const response = await ai.models.generateContent({
-    model: modelName,
-    contents: { parts },
-    config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          companyName: { type: Type.STRING },
-          reportingPeriod: { type: Type.STRING },
-          currencySymbol: { type: Type.STRING },
-          currencyCode: { type: Type.STRING },
-          warnings: { type: Type.ARRAY, items: { type: Type.STRING } },
-          rows: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                accountCode: { type: Type.STRING },
-                accountName: { type: Type.STRING },
-                debit: { type: Type.NUMBER },
-                credit: { type: Type.NUMBER },
-                priorDebit: { type: Type.NUMBER },
-                priorCredit: { type: Type.NUMBER },
-                category: { type: Type.STRING },
-                costBehavior: { type: Type.STRING },
+  // Stream response to avoid Cloudflare 100s first-byte 524 timeouts and keep schema lean
+  const rawJson =
+    (await generateStreamedText(ai, {
+      model: modelName,
+      contents: { parts },
+      config: {
+        thinkingConfig: { thinkingLevel: resolveThinkingLevel(modelName) },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            companyName: { type: Type.STRING },
+            reportingPeriod: { type: Type.STRING },
+            currencySymbol: { type: Type.STRING },
+            currencyCode: { type: Type.STRING },
+            warnings: { type: Type.ARRAY, items: { type: Type.STRING } },
+            rows: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  accountCode: { type: Type.STRING },
+                  accountName: { type: Type.STRING },
+                  debit: { type: Type.NUMBER },
+                  credit: { type: Type.NUMBER },
+                  priorDebit: { type: Type.NUMBER },
+                  priorCredit: { type: Type.NUMBER },
+                },
+                required: ['accountName', 'debit', 'credit'],
               },
-              required: ['accountName', 'debit', 'credit', 'category', 'costBehavior'],
             },
           },
+          required: ['rows'],
         },
-        required: ['rows'],
       },
-    },
-  });
+    })) || '{}';
 
-  const rawJson = (response.text ?? '{}').trim();
   const parsed = JSON.parse(rawJson) as {
     companyName?: string;
     reportingPeriod?: string;
@@ -171,8 +217,6 @@ Rules:
       credit: number;
       priorDebit?: number;
       priorCredit?: number;
-      category: string;
-      costBehavior: string;
     }>;
   };
 
@@ -183,9 +227,6 @@ Rules:
       const debit = Math.max(0, Number(r.debit) || 0);
       const credit = Math.max(0, Number(r.credit) || 0);
       const det = classifyAccountDeterministic(r.accountName, debit, credit, r.accountCode ?? '');
-      const category = sanitizeCategory(r.category, det.category);
-      const costBehavior = sanitizeCostBehavior(r.costBehavior, det.costBehavior);
-      const subType = category === det.category ? det.subType : defaultSubTypeForCategory(category);
 
       return {
         id: `ai-${idx}-${Math.random().toString(36).slice(2, 7)}`,
@@ -195,18 +236,18 @@ Rules:
         credit: Math.round(credit * 100) / 100,
         priorDebit: r.priorDebit ? Math.round(Math.max(0, Number(r.priorDebit)) * 100) / 100 : undefined,
         priorCredit: r.priorCredit ? Math.round(Math.max(0, Number(r.priorCredit)) * 100) / 100 : undefined,
-        category,
-        subType,
-        costBehavior,
-        semiVariablePct: costBehavior === 'Semi-Variable' ? 50 : undefined,
+        category: det.category,
+        subType: det.subType,
+        costBehavior: det.costBehavior,
+        semiVariablePct: det.semiVariablePct,
       };
     });
 
   return {
     companyName: parsed.companyName?.trim() || undefined,
     reportingPeriod: parsed.reportingPeriod?.trim() || undefined,
-    currencySymbol: parsed.currencySymbol?.trim() || '$',
-    currencyCode: parsed.currencyCode?.trim() || 'USD',
+    currencySymbol: parsed.currencySymbol?.trim() || undefined,
+    currencyCode: parsed.currencyCode?.trim() || undefined,
     lines,
     warnings: Array.isArray(parsed.warnings) ? parsed.warnings : [],
   };
@@ -226,32 +267,33 @@ export async function classifyAccountsWithGemini(
     credit: l.credit,
   }));
 
-  const response = await ai.models.generateContent({
-    model: modelName,
-    contents: `Classify these trial balance accounts according to IFRS 18 and Marginal Costing principles.
+  const rawJson =
+    (await generateStreamedText(ai, {
+      model: modelName,
+      contents: `Classify these trial balance accounts according to IFRS 18 and Marginal Costing principles.
 Allowed categories: ${ACCOUNT_CATEGORIES.join(', ')}.
 Allowed costBehavior: ${COST_BEHAVIORS.join(', ')} (use "N/A" for Assets, Liabilities, Equity, Revenue; use "Fixed", "Variable", or "Semi-Variable" for Costs/Expenses).
 Accounts JSON:
 ${JSON.stringify(compactRows)}`,
-    config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            id: { type: Type.STRING },
-            category: { type: Type.STRING },
-            costBehavior: { type: Type.STRING },
+      config: {
+        thinkingConfig: { thinkingLevel: resolveThinkingLevel(modelName) },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              category: { type: Type.STRING },
+              costBehavior: { type: Type.STRING },
+            },
+            required: ['id', 'category', 'costBehavior'],
           },
-          required: ['id', 'category', 'costBehavior'],
         },
       },
-    },
-  });
+    })) || '[]';
 
-  const classified = JSON.parse((response.text ?? '[]').trim()) as Array<{
+  const classified = JSON.parse(rawJson) as Array<{
     id: string;
     category: string;
     costBehavior: string;
@@ -334,53 +376,54 @@ export async function generateExecutiveSummaryWithGemini(
     altmanZ: pkg.altmanZ,
   };
 
-  const response = await ai.models.generateContent({
-    model: modelName,
-    contents: `You are a seasoned CFO and Chartered Financial Analyst (CFA). Prepare an institutional, board-ready Executive Financial Commentary based strictly on the IFRS 18 & IAS 7 financial data provided below.
+  const rawJson =
+    (await generateStreamedText(ai, {
+      model: modelName,
+      contents: `You are a seasoned CFO and Chartered Financial Analyst (CFA). Prepare an institutional, board-ready Executive Financial Commentary based strictly on the IFRS 18 & IAS 7 financial data provided below.
 Cite exact computed figures and currency symbols from the data—do not invent numbers.
 Keep prose crisp, analytical, and executive-grade.
 
 Financial Package Snapshot:
 ${JSON.stringify(snapshot)}`,
-    config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          headline: { type: Type.STRING, description: 'Single crisp executive headline summarizing overall financial health' },
-          executiveOverview: { type: Type.STRING, description: '2-3 sentence CFO synthesis citing exact revenue, operating profit, net profit, and cash/solvency posture' },
-          keyStrengths: { type: Type.ARRAY, items: { type: Type.STRING }, description: '3-4 bullet points citing exact ratios/figures' },
-          redFlagsAndRisks: { type: Type.ARRAY, items: { type: Type.STRING }, description: '2-4 specific financial risks or watch items grounded in the data' },
-          workingCapitalEfficiency: { type: Type.STRING, description: 'Focused paragraph on liquidity, CCC/DSO/DIO/DPO, and IAS 7 operating cash conversion' },
-          profitabilityDrivers: { type: Type.ARRAY, items: { type: Type.STRING }, description: '3-4 bullets referencing IFRS 18 operating margin, DuPont ROE levers, and CVP P/V ratio' },
-          strategicRecommendations: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                priority: { type: Type.STRING, description: 'Must be Immediate, Near-Term, or Strategic' },
-                action: { type: Type.STRING },
-                expectedImpact: { type: Type.STRING },
+      config: {
+        thinkingConfig: { thinkingLevel: resolveThinkingLevel(modelName) },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            headline: { type: Type.STRING, description: 'Single crisp executive headline summarizing overall financial health' },
+            executiveOverview: { type: Type.STRING, description: '2-3 sentence CFO synthesis citing exact revenue, operating profit, net profit, and cash/solvency posture' },
+            keyStrengths: { type: Type.ARRAY, items: { type: Type.STRING }, description: '3-4 bullet points citing exact ratios/figures' },
+            redFlagsAndRisks: { type: Type.ARRAY, items: { type: Type.STRING }, description: '2-4 specific financial risks or watch items grounded in the data' },
+            workingCapitalEfficiency: { type: Type.STRING, description: 'Focused paragraph on liquidity, CCC/DSO/DIO/DPO, and IAS 7 operating cash conversion' },
+            profitabilityDrivers: { type: Type.ARRAY, items: { type: Type.STRING }, description: '3-4 bullets referencing IFRS 18 operating margin, DuPont ROE levers, and CVP P/V ratio' },
+            strategicRecommendations: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  priority: { type: Type.STRING, description: 'Must be Immediate, Near-Term, or Strategic' },
+                  action: { type: Type.STRING },
+                  expectedImpact: { type: Type.STRING },
+                },
+                required: ['priority', 'action', 'expectedImpact'],
               },
-              required: ['priority', 'action', 'expectedImpact'],
             },
           },
+          required: [
+            'headline',
+            'executiveOverview',
+            'keyStrengths',
+            'redFlagsAndRisks',
+            'workingCapitalEfficiency',
+            'profitabilityDrivers',
+            'strategicRecommendations',
+          ],
         },
-        required: [
-          'headline',
-          'executiveOverview',
-          'keyStrengths',
-          'redFlagsAndRisks',
-          'workingCapitalEfficiency',
-          'profitabilityDrivers',
-          'strategicRecommendations',
-        ],
       },
-    },
-  });
+    })) || '{}';
 
-  const data = JSON.parse((response.text ?? '{}').trim()) as Omit<ExecutiveCommentary, 'generatedAt'>;
+  const data = JSON.parse(rawJson) as Omit<ExecutiveCommentary, 'generatedAt'>;
 
   return {
     headline: data.headline || 'Executive Financial Assessment',

@@ -1,8 +1,8 @@
 import * as XLSX from 'xlsx';
 import mammoth from 'mammoth';
-import { extractText, getDocumentProxy } from 'unpdf';
 import type { ReconciliationSummary, TrialBalanceLine } from '../src/types/financial.ts';
 import { computeReconciliation } from '../src/engine/financialEngine.ts';
+import { extractTabularPdfText } from '../src/engine/pdfExtractor.ts';
 import { parseGridRows, parsePlainTextTrialBalance } from '../src/engine/textParser.ts';
 import { extractTrialBalanceWithGemini } from './geminiClient.ts';
 
@@ -188,19 +188,20 @@ export async function ingestUploadedFile(params: {
     };
   }
 
-  // 4. PDF Documents (both digital text-based and scanned image PDFs)
+  // 4. PDF Documents (fast tabular text extraction first; compact text or Vision OCR fallback)
   if (ext === 'pdf' || params.mimeType === 'application/pdf') {
     let extractedPdfText = '';
+    let hasTextLayer = false;
     try {
-      const pdf = await getDocumentProxy(new Uint8Array(params.buffer));
-      const { text } = await extractText(pdf, { mergePages: true });
-      extractedPdfText = (text || '').trim();
+      const pdfData = await extractTabularPdfText(new Uint8Array(params.buffer));
+      extractedPdfText = pdfData.text.trim();
+      hasTextLayer = pdfData.hasTextLayer;
     } catch {
       warnings.push('PDF digital text layer could not be read directly; routing to Gemini Vision OCR.');
     }
 
-    // Try deterministic parser first if digital text is substantial and preferAI is not forced
-    if (extractedPdfText.length > 80 && !params.preferAI) {
+    // Try deterministic parser first if digital text is present and preferAI is not forced
+    if (hasTextLayer && !params.preferAI) {
       const detParsed = parsePlainTextTrialBalance(extractedPdfText);
       const rec = computeReconciliation(detParsed.lines);
       if (detParsed.lines.length >= 3 && rec.isBalanced) {
@@ -218,7 +219,26 @@ export async function ingestUploadedFile(params: {
       }
     }
 
-    // Scanned PDF or complex multi-column PDF -> Gemini multimodal native PDF OCR
+    // If the PDF has a digital text layer, send compact extracted text to Gemini (10x faster than raw PDF binary!)
+    if (hasTextLayer && extractedPdfText.length > 60) {
+      const aiResult = await extractTrialBalanceWithGemini({
+        rawText: extractedPdfText,
+        fileName: params.originalName,
+      });
+      return {
+        lines: aiResult.lines,
+        reconciliation: computeReconciliation(aiResult.lines),
+        detectedCurrencySymbol: aiResult.currencySymbol || '$',
+        detectedCurrencyCode: aiResult.currencyCode || 'USD',
+        hasExplicitCurrency: Boolean(aiResult.currencyCode),
+        detectedCompanyName: aiResult.companyName,
+        detectedPeriod: aiResult.reportingPeriod,
+        parserMethod: 'gemini_text_extraction',
+        warnings: [...warnings, ...aiResult.warnings],
+      };
+    }
+
+    // Scanned / image-only PDF -> Gemini multimodal native PDF OCR
     const aiResult = await extractTrialBalanceWithGemini({
       mimeType: 'application/pdf',
       base64Data: params.buffer.toString('base64'),
@@ -229,6 +249,7 @@ export async function ingestUploadedFile(params: {
       reconciliation: computeReconciliation(aiResult.lines),
       detectedCurrencySymbol: aiResult.currencySymbol || '$',
       detectedCurrencyCode: aiResult.currencyCode || 'USD',
+      hasExplicitCurrency: Boolean(aiResult.currencyCode),
       detectedCompanyName: aiResult.companyName,
       detectedPeriod: aiResult.reportingPeriod,
       parserMethod: 'gemini_vision_ocr',

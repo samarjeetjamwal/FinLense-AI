@@ -240,14 +240,19 @@ export const onRequestPost = async (context: PagesFunctionContext): Promise<Resp
       );
     }
 
-    // 2. JSON body with pasted plain text / CSV
+    // 2. JSON body with pasted plain text / CSV / browser-extracted PDF text
     const body = (await context.request.json().catch(() => null)) as {
       rawText?: string;
       preferAI?: boolean;
+      fileName?: string;
     } | null;
 
     const rawText = typeof body?.rawText === 'string' ? body.rawText : '';
     const preferAI = body?.preferAI === true;
+    const fileName =
+      typeof body?.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim()
+        : 'pasted-trial-balance.txt';
 
     if (!rawText.trim()) {
       return jsonResponse(
@@ -259,7 +264,7 @@ export const onRequestPost = async (context: PagesFunctionContext): Promise<Resp
       return jsonResponse({ error: 'Pasted text exceeds the 500KB limit.' }, 400);
     }
 
-    return await handleRawText(rawText, preferAI, 'pasted-trial-balance.txt', geminiConfig);
+    return await handleRawText(rawText, preferAI, fileName, geminiConfig);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to parse Trial Balance.';
     return jsonResponse({ error: message }, 422);

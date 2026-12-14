@@ -94,6 +94,10 @@ async function startServer() {
       }
 
       const rawText = typeof req.body?.rawText === 'string' ? req.body.rawText : '';
+      const fileName =
+        typeof req.body?.fileName === 'string' && req.body.fileName.trim()
+          ? req.body.fileName.trim()
+          : 'pasted-trial-balance.txt';
       if (!rawText.trim()) {
         res.status(400).json({
           error: 'Please upload a Trial Balance file or provide pasted text.',
@@ -105,7 +109,7 @@ async function startServer() {
         return;
       }
 
-      const result = await ingestRawText(rawText, preferAI);
+      const result = await ingestRawText(rawText, preferAI, fileName);
       res.json(result);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to parse Trial Balance.';
