@@ -10,21 +10,49 @@ import type {
 import { ACCOUNT_CATEGORIES, COST_BEHAVIORS } from '../src/types/financial.ts';
 import { classifyAccountDeterministic, defaultSubTypeForCategory } from '../src/engine/classifier.ts';
 
-const MODEL_NAME = 'gemini-4-hydrogen';
+const DEFAULT_MODEL_NAME = 'gemini-4-hydrogen';
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+export interface GeminiRuntimeConfig {
+  apiKey?: string;
+  gatewayUrl?: string;
+  gatewayToken?: string;
+  model?: string;
+}
+
+function getProcessEnv(key: string): string | undefined {
+  if (typeof process !== 'undefined' && process.env) {
+    return process.env[key];
+  }
+  return undefined;
+}
+
+function resolveModelName(config?: GeminiRuntimeConfig): string {
+  return (config?.model || getProcessEnv('GEMINI_MODEL') || DEFAULT_MODEL_NAME).trim();
+}
+
+function getAiClient(config?: GeminiRuntimeConfig): GoogleGenAI {
+  const apiKey = (config?.apiKey ?? getProcessEnv('GEMINI_API_KEY') ?? '').trim();
+  const gatewayUrl = (config?.gatewayUrl ?? getProcessEnv('CLOUDFLARE_AI_GATEWAY_URL') ?? '').trim();
+  const gatewayToken = (config?.gatewayToken ?? getProcessEnv('CF_AIG_TOKEN') ?? '').trim();
+
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets to enable AI extraction and CFO commentary.'
+      'GEMINI_API_KEY is not configured. Save your Google AI Studio API key in Cloudflare Settings > Variables and Secrets (or AI Studio Settings > Secrets) to enable AI extraction and CFO commentary.'
     );
   }
+
+  const headers: Record<string, string> = {
+    'User-Agent': 'aistudio-build',
+  };
+  if (gatewayToken) {
+    headers['cf-aig-authorization'] = `Bearer ${gatewayToken}`;
+  }
+
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
+      ...(gatewayUrl ? { baseUrl: gatewayUrl.replace(/\/+$/, '') } : {}),
+      headers,
     },
   });
 }
@@ -52,13 +80,17 @@ export interface AIExtractedTrialBalance {
   warnings: string[];
 }
 
-export async function extractTrialBalanceWithGemini(params: {
-  mimeType?: string;
-  base64Data?: string;
-  rawText?: string;
-  fileName?: string;
-}): Promise<AIExtractedTrialBalance> {
-  const ai = getAiClient();
+export async function extractTrialBalanceWithGemini(
+  params: {
+    mimeType?: string;
+    base64Data?: string;
+    rawText?: string;
+    fileName?: string;
+  },
+  runtimeConfig?: GeminiRuntimeConfig
+): Promise<AIExtractedTrialBalance> {
+  const ai = getAiClient(runtimeConfig);
+  const modelName = resolveModelName(runtimeConfig);
 
   const promptText = `You are a Principal Chartered Accountant & IFRS 18 Specialist.
 Extract EVERY account row from the provided Trial Balance document/image/text.
@@ -89,7 +121,7 @@ Rules:
   });
 
   const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+    model: modelName,
     contents: { parts },
     config: {
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -181,9 +213,11 @@ Rules:
 }
 
 export async function classifyAccountsWithGemini(
-  lines: TrialBalanceLine[]
+  lines: TrialBalanceLine[],
+  runtimeConfig?: GeminiRuntimeConfig
 ): Promise<TrialBalanceLine[]> {
-  const ai = getAiClient();
+  const ai = getAiClient(runtimeConfig);
+  const modelName = resolveModelName(runtimeConfig);
   const compactRows = lines.slice(0, 300).map((l) => ({
     id: l.id,
     code: l.accountCode,
@@ -193,7 +227,7 @@ export async function classifyAccountsWithGemini(
   }));
 
   const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+    model: modelName,
     contents: `Classify these trial balance accounts according to IFRS 18 and Marginal Costing principles.
 Allowed categories: ${ACCOUNT_CATEGORIES.join(', ')}.
 Allowed costBehavior: ${COST_BEHAVIORS.join(', ')} (use "N/A" for Assets, Liabilities, Equity, Revenue; use "Fixed", "Variable", or "Semi-Variable" for Costs/Expenses).
@@ -243,9 +277,11 @@ ${JSON.stringify(compactRows)}`,
 
 export async function generateExecutiveSummaryWithGemini(
   metadata: CompanyMetadata,
-  pkg: ComputedFinancialPackage
+  pkg: ComputedFinancialPackage,
+  runtimeConfig?: GeminiRuntimeConfig
 ): Promise<ExecutiveCommentary> {
-  const ai = getAiClient();
+  const ai = getAiClient(runtimeConfig);
+  const modelName = resolveModelName(runtimeConfig);
 
   const snapshot = {
     company: metadata.companyName,
@@ -299,7 +335,7 @@ export async function generateExecutiveSummaryWithGemini(
   };
 
   const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+    model: modelName,
     contents: `You are a seasoned CFO and Chartered Financial Analyst (CFA). Prepare an institutional, board-ready Executive Financial Commentary based strictly on the IFRS 18 & IAS 7 financial data provided below.
 Cite exact computed figures and currency symbols from the data—do not invent numbers.
 Keep prose crisp, analytical, and executive-grade.

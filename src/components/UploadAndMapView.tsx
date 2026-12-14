@@ -26,6 +26,7 @@ import { defaultCostBehaviorForCategory, defaultSubTypeForCategory } from '../en
 import { deriveOpeningBalancesFromTB } from '../engine/financialEngine';
 import { formatCurrency, SUPPORTED_CURRENCIES } from '../engine/numberParser';
 import { MERIDIAN_SAMPLE, AETHERCLOUD_SAMPLE, type SampleDataset } from '../engine/sampleData';
+import { readApiJson } from '../utils/apiClient';
 
 interface UploadAndMapViewProps {
   lines: TrialBalanceLine[];
@@ -163,10 +164,10 @@ export function UploadAndMapView({
         method: 'POST',
         body: formData,
       });
-      const json = await res.json();
-      if (!res.ok) {
-        throw new Error(json.error || 'Unable to parse uploaded file.');
-      }
+      const json = await readApiJson<Parameters<typeof applyParsedPayload>[0]>(
+        res,
+        'Unable to parse uploaded file.'
+      );
       applyParsedPayload(json);
     } catch (err: unknown) {
       setParseMessage({
@@ -191,10 +192,10 @@ export function UploadAndMapView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rawText, preferAI }),
       });
-      const json = await res.json();
-      if (!res.ok) {
-        throw new Error(json.error || 'Could not parse pasted text.');
-      }
+      const json = await readApiJson<Parameters<typeof applyParsedPayload>[0]>(
+        res,
+        'Could not parse pasted text.'
+      );
       applyParsedPayload(json);
     } catch (err: unknown) {
       setParseMessage({
@@ -216,10 +217,10 @@ export function UploadAndMapView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lines }),
       });
-      const json = await res.json();
-      if (!res.ok) {
-        throw new Error(json.error || 'AI classification failed.');
-      }
+      const json = await readApiJson<{ lines: TrialBalanceLine[] }>(
+        res,
+        'AI classification failed.'
+      );
       onUpdateLines(json.lines);
       setParseMessage({
         type: 'success',

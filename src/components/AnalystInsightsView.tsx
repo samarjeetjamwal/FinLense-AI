@@ -13,6 +13,7 @@ import type {
   ExecutiveCommentary,
 } from '../types/financial';
 import { formatCurrency, formatPct } from '../engine/numberParser';
+import { readApiJson } from '../utils/apiClient';
 
 interface AnalystInsightsViewProps {
   pkg: ComputedFinancialPackage;
@@ -42,10 +43,10 @@ export function AnalystInsightsView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ metadata, financialPackage: pkg }),
       });
-      const json = await res.json();
-      if (!res.ok) {
-        throw new Error(json.error || 'Could not generate executive commentary.');
-      }
+      const json = await readApiJson<{ commentary: ExecutiveCommentary }>(
+        res,
+        'Could not generate executive commentary.'
+      );
       onCommentaryChange(json.commentary);
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Executive commentary request failed.');
