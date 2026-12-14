@@ -3,11 +3,16 @@ import {
   AlertTriangle,
   CheckCircle2,
   ClipboardPaste,
+  Download,
   FileUp,
+  Info,
   Loader2,
+  Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
+  ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -16,6 +21,8 @@ import type {
   AccountSubType,
   CompanyMetadata,
   CostBehavior,
+  DataSource,
+  IngestedTrialBalancePayload,
   OpeningBalances,
   ReconciliationSummary,
   TrialBalanceLine,
@@ -25,8 +32,10 @@ import { ACCOUNT_CATEGORIES, COST_BEHAVIORS } from '../types/financial';
 import { defaultCostBehaviorForCategory, defaultSubTypeForCategory } from '../engine/classifier';
 import { deriveOpeningBalancesFromTB } from '../engine/financialEngine';
 import { formatCurrency, SUPPORTED_CURRENCIES } from '../engine/numberParser';
+import { parseGridRows, parsePlainTextTrialBalance } from '../engine/textParser';
 import { MERIDIAN_SAMPLE, AETHERCLOUD_SAMPLE, type SampleDataset } from '../engine/sampleData';
 import { readApiJson } from '../utils/apiClient';
+import { exportBlankTrialBalanceTemplateCsv } from '../utils/exportEngine';
 
 interface UploadAndMapViewProps {
   lines: TrialBalanceLine[];
@@ -34,12 +43,31 @@ interface UploadAndMapViewProps {
   adjustments: YearEndAdjustments;
   openingBalances: OpeningBalances;
   metadata: CompanyMetadata;
+  dataSource: DataSource;
+  sourceLabel: string;
+  reportsExecuted: boolean;
+  lastExecutedAt: string | null;
+  canUndoClear: boolean;
+  onIngestTrialBalance: (payload: IngestedTrialBalancePayload) => void;
+  onClearAllData: () => void;
+  onUndoClear: () => void;
+  onExecuteReports: () => void;
   onUpdateLines: (lines: TrialBalanceLine[]) => void;
   onUpdateAdjustments: (adj: YearEndAdjustments) => void;
   onUpdateOpeningBalances: (ob: OpeningBalances) => void;
   onUpdateMetadata: (meta: CompanyMetadata) => void;
   onLoadSample: (dataset: SampleDataset) => void;
-  onProceedToStatements: () => void;
+}
+
+interface ParsedApiResponse {
+  lines: TrialBalanceLine[];
+  detectedCurrencySymbol?: string;
+  detectedCurrencyCode?: string;
+  hasExplicitCurrency?: boolean;
+  detectedCompanyName?: string;
+  detectedPeriod?: string;
+  parserMethod?: string;
+  warnings?: string[];
 }
 
 const SUB_TYPE_OPTIONS: Record<AccountCategory, Array<{ value: AccountSubType; label: string }>> = {
@@ -84,6 +112,20 @@ const SUB_TYPE_OPTIONS: Record<AccountCategory, Array<{ value: AccountSubType; l
   ],
 };
 
+const PNL_CATEGORIES = new Set<AccountCategory>([
+  'Revenue',
+  'Direct Costs / COGS',
+  'Indirect Operating Expenses',
+  'Finance Costs',
+]);
+
+const BS_CATEGORIES = new Set<AccountCategory>([
+  'Non-Current Assets',
+  'Current Assets',
+  'Equity',
+  'Non-Current Liabilities',
+  'Current Liabilities',
+]);
 
 export function UploadAndMapView({
   lines,
@@ -91,12 +133,20 @@ export function UploadAndMapView({
   adjustments,
   openingBalances,
   metadata,
+  dataSource,
+  sourceLabel,
+  reportsExecuted,
+  lastExecutedAt,
+  canUndoClear,
+  onIngestTrialBalance,
+  onClearAllData,
+  onUndoClear,
+  onExecuteReports,
   onUpdateLines,
   onUpdateAdjustments,
   onUpdateOpeningBalances,
   onUpdateMetadata,
   onLoadSample,
-  onProceedToStatements,
 }: UploadAndMapViewProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [inputMode, setInputMode] = useState<'file' | 'paste'>('file');
@@ -124,32 +174,109 @@ export function UploadAndMapView({
     });
   }, [lines, searchQuery, categoryFilter]);
 
-  const applyParsedPayload = (data: {
-    lines: TrialBalanceLine[];
-    detectedCurrencySymbol?: string;
-    detectedCurrencyCode?: string;
-    detectedCompanyName?: string;
-    detectedPeriod?: string;
-    parserMethod?: string;
-    warnings?: string[];
-  }) => {
-    onUpdateLines(data.lines);
-    onUpdateMetadata({
-      ...metadata,
-      companyName: data.detectedCompanyName || metadata.companyName,
-      reportingPeriod: data.detectedPeriod || metadata.reportingPeriod,
-      currencySymbol: data.detectedCurrencySymbol || metadata.currencySymbol,
-      currencyCode: data.detectedCurrencyCode || metadata.currencyCode,
-    });
-    const derivedOB = deriveOpeningBalancesFromTB(data.lines);
-    if (derivedOB) {
-      onUpdateOpeningBalances(derivedOB);
+  // Pre-Execution 4-Point Accounting Audit Summary
+  const auditChecks = useMemo(() => {
+    const pnlCount = lines.filter((l) => PNL_CATEGORIES.has(l.category)).length;
+    const bsCount = lines.filter((l) => BS_CATEGORIES.has(l.category)).length;
+    const hasRevenue = lines.some((l) => l.category === 'Revenue');
+    const hasAssets = lines.some(
+      (l) => l.category === 'Current Assets' || l.category === 'Non-Current Assets'
+    );
+
+    const expenseLines = lines.filter(
+      (l) =>
+        l.category === 'Direct Costs / COGS' ||
+        l.category === 'Indirect Operating Expenses' ||
+        l.category === 'Finance Costs'
+    );
+    const taggedExpenses = expenseLines.filter((l) => l.costBehavior !== 'N/A').length;
+
+    const coverageOk = lines.length > 0 && hasRevenue && hasAssets;
+    const coverageStatus: 'pass' | 'warn' | 'idle' =
+      lines.length === 0 ? 'idle' : coverageOk ? 'pass' : 'warn';
+
+    const cvpStatus: 'pass' | 'warn' | 'idle' =
+      lines.length === 0
+        ? 'idle'
+        : expenseLines.length === 0 || taggedExpenses === expenseLines.length
+          ? 'pass'
+          : 'warn';
+
+    return {
+      pnlCount,
+      bsCount,
+      hasRevenue,
+      hasAssets,
+      coverageStatus,
+      expenseCount: expenseLines.length,
+      taggedExpenses,
+      cvpStatus,
+    };
+  }, [lines]);
+
+  const applyParsedPayload = (
+    data: ParsedApiResponse,
+    sourceMeta: { sourceLabel: string; sourceFileName?: string }
+  ) => {
+    if (!Array.isArray(data.lines) || data.lines.length === 0) {
+      setParseMessage({
+        type: 'error',
+        text: 'No valid Debit/Credit ledger lines were extracted. Check the file layout or enable Gemini AI extraction.',
+      });
+      return;
     }
+
+    onIngestTrialBalance({
+      lines: data.lines,
+      detectedCurrencySymbol: data.detectedCurrencySymbol,
+      detectedCurrencyCode: data.detectedCurrencyCode,
+      hasExplicitCurrency: data.hasExplicitCurrency,
+      detectedCompanyName: data.detectedCompanyName,
+      detectedPeriod: data.detectedPeriod,
+      sourceLabel: sourceMeta.sourceLabel,
+      sourceFileName: sourceMeta.sourceFileName,
+    });
+
     const warnSuffix = data.warnings?.length ? ` (${data.warnings[0]})` : '';
     setParseMessage({
       type: 'success',
-      text: `Extracted ${data.lines.length} accounts via ${data.parserMethod?.replace(/_/g, ' ') ?? 'parser'}.${warnSuffix}`,
+      text: `Staged ${data.lines.length} accounts via ${data.parserMethod?.replace(/_/g, ' ') ?? 'parser'}. Press "Execute & Generate All Reports" when ready.${warnSuffix}`,
     });
+  };
+
+  // Client-side fallback for structured files if backend API is temporarily unreachable
+  const tryClientSideFileFallback = async (file: File): Promise<ParsedApiResponse | null> => {
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+    if (ext === 'csv' || ext === 'tsv' || ext === 'txt') {
+      const text = await file.text();
+      const parsed = parsePlainTextTrialBalance(text);
+      if (parsed.lines.length > 0) {
+        return {
+          ...parsed,
+          parserMethod: 'client_csv_text_parser',
+        };
+      }
+      return null;
+    }
+    if (ext === 'xlsx' || ext === 'xls') {
+      const XLSX = await import('xlsx');
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array', raw: false });
+      const firstSheet = workbook.SheetNames[0];
+      if (!firstSheet) return null;
+      const grid = XLSX.utils.sheet_to_json<(string | number | null)[]>(
+        workbook.Sheets[firstSheet],
+        { header: 1, defval: '' }
+      );
+      const parsed = parseGridRows(grid);
+      if (parsed.lines.length > 0) {
+        return {
+          ...parsed,
+          parserMethod: 'client_excel_parser',
+        };
+      }
+    }
+    return null;
   };
 
   const handleFileUpload = async (file: File) => {
@@ -164,12 +291,29 @@ export function UploadAndMapView({
         method: 'POST',
         body: formData,
       });
-      const json = await readApiJson<Parameters<typeof applyParsedPayload>[0]>(
+      const json = await readApiJson<ParsedApiResponse>(
         res,
         'Unable to parse uploaded file.'
       );
-      applyParsedPayload(json);
+      applyParsedPayload(json, {
+        sourceLabel: file.name,
+        sourceFileName: file.name,
+      });
     } catch (err: unknown) {
+      if (!preferAI) {
+        try {
+          const fallback = await tryClientSideFileFallback(file);
+          if (fallback) {
+            applyParsedPayload(fallback, {
+              sourceLabel: file.name,
+              sourceFileName: file.name,
+            });
+            return;
+          }
+        } catch {
+          // Fall through to original error message
+        }
+      }
       setParseMessage({
         type: 'error',
         text: err instanceof Error ? err.message : 'File upload failed.',
@@ -181,7 +325,10 @@ export function UploadAndMapView({
 
   const handleParsePastedText = async () => {
     if (!rawText.trim()) {
-      setParseMessage({ type: 'error', text: 'Paste a CSV, tab-separated, or plain-text Trial Balance first.' });
+      setParseMessage({
+        type: 'error',
+        text: 'Paste a CSV, tab-separated, or plain-text Trial Balance first.',
+      });
       return;
     }
     setIsParsing(true);
@@ -192,12 +339,28 @@ export function UploadAndMapView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rawText, preferAI }),
       });
-      const json = await readApiJson<Parameters<typeof applyParsedPayload>[0]>(
+      const json = await readApiJson<ParsedApiResponse>(
         res,
         'Could not parse pasted text.'
       );
-      applyParsedPayload(json);
+      applyParsedPayload(json, {
+        sourceLabel: 'Pasted Trial Balance',
+        sourceFileName: 'pasted-trial-balance.txt',
+      });
     } catch (err: unknown) {
+      if (!preferAI) {
+        const localParsed = parsePlainTextTrialBalance(rawText);
+        if (localParsed.lines.length > 0) {
+          applyParsedPayload(
+            { ...localParsed, parserMethod: 'client_csv_text_parser' },
+            {
+              sourceLabel: 'Pasted Trial Balance',
+              sourceFileName: 'pasted-trial-balance.txt',
+            }
+          );
+          return;
+        }
+      }
       setParseMessage({
         type: 'error',
         text: err instanceof Error ? err.message : 'Parsing failed.',
@@ -318,6 +481,85 @@ export function UploadAndMapView({
 
   return (
     <div className="space-y-6">
+      {/* Contextual Workspace Status Banners */}
+      {dataSource === 'sample' && lines.length > 0 && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 px-4 py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <Info className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+            <p className="text-xs text-slate-700 dark:text-slate-200">
+              <span className="font-semibold text-[#0F172A] dark:text-white">
+                Sample Dataset Loaded ({metadata.companyName || sourceLabel}).
+              </span>{' '}
+              Uploading or pasting your own Trial Balance automatically replaces all sample accounts, adjustments, and opening balances.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClearAllData}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/30 hover:border-rose-300 hover:text-[#EF4444] text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            Clear Sample Data
+          </button>
+        </div>
+      )}
+
+      {dataSource === 'blank' && canUndoClear && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] px-4 py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <CheckCircle2 className="h-4 w-4 text-[#10B981] shrink-0" aria-hidden="true" />
+            <p className="text-xs text-slate-700 dark:text-slate-300">
+              <span className="font-semibold text-[#0F172A] dark:text-white">Workspace cleared.</span>{' '}
+              All previous accounts, adjustments, and opening balances have been removed. Upload a new Trial Balance below or undo.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onUndoClear}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold text-[#0F172A] dark:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            Undo Clear
+          </button>
+        </div>
+      )}
+
+      {lines.length > 0 && !reportsExecuted && (
+        <div className="rounded-xl border border-blue-200 dark:border-blue-900/70 bg-blue-50/75 dark:bg-blue-950/30 px-5 py-4 flex flex-wrap lg:flex-nowrap items-center justify-between gap-4">
+          <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#2563EB] text-white">
+              <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-[#0F172A] dark:text-white">
+                Trial Balance Staged — Ready to Execute ({sourceLabel || metadata.companyName || 'Uploaded Data'})
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                {lines.length} accounts loaded cleanly with fresh adjustments. Verify account mappings or Year-End Adjustments below, then press Execute to compile all IFRS 18 reports.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onClearAllData}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-rose-300 hover:text-[#EF4444] text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              Clear Data
+            </button>
+            <button
+              type="button"
+              onClick={onExecuteReports}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+              Execute & Generate All Reports
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Row 1: Ingestion Panel + Entity Setup */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
         {/* Universal Multi-Format Ingestion Card */}
@@ -413,6 +655,14 @@ export function UploadAndMapView({
                     </button>
                     <button
                       type="button"
+                      onClick={() => exportBlankTrialBalanceTemplateCsv()}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-[#0F172A] dark:text-slate-200 transition-colors whitespace-nowrap"
+                    >
+                      <Download className="h-3.5 w-3.5 text-[#2563EB]" aria-hidden="true" />
+                      Download CSV Template
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onLoadSample(MERIDIAN_SAMPLE)}
                       className="w-full sm:w-auto px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-[#0F172A] dark:text-slate-200 transition-colors whitespace-nowrap"
                     >
@@ -447,7 +697,7 @@ export function UploadAndMapView({
                   type="button"
                   onClick={() =>
                     setRawText(
-                      `Code,Account Name,Debit,Credit\n1010,Cash & Bank Balances,245000,0\n1020,Accounts Receivable,165000,0\n1510,Machinery & Equipment,540000,0\n1590,Accumulated Depreciation,0,90000\n2010,Trade Payables,0,115000\n2510,Bank Term Loan,0,220000\n3010,Share Capital,0,300000\n3020,Retained Earnings,0,85000\n4010,Operating Sales Revenue,0,980000\n5020,Cost of Direct Materials,460000,0\n6110,Staff Salaries,210000,0\n6120,Facility Rent & Admin,115000,0\n6210,Depreciation Expense,35000,0\n8010,Loan Interest Expense,20000,0`
+                      `Acme Industrial Components Ltd\nFY 2025-26\nCode,Account Name,Debit,Credit\n1010,Cash & Bank Balances,245000,0\n1020,Accounts Receivable,165000,0\n1510,Machinery & Equipment,540000,0\n1590,Accumulated Depreciation,0,90000\n2010,Trade Payables,0,115000\n2510,Bank Term Loan,0,220000\n3010,Share Capital,0,300000\n3020,Retained Earnings,0,85000\n4010,Operating Sales Revenue,0,980000\n5020,Cost of Direct Materials,460000,0\n6110,Staff Salaries,210000,0\n6120,Facility Rent & Admin,115000,0\n6210,Depreciation Expense,35000,0\n8010,Loan Interest Expense,20000,0`
                     )
                   }
                   className="text-xs font-medium text-[#2563EB] hover:underline whitespace-nowrap"
@@ -512,6 +762,7 @@ export function UploadAndMapView({
                 <input
                   id="company-name"
                   type="text"
+                  placeholder="Enter legal entity name"
                   value={metadata.companyName}
                   onChange={(e) => onUpdateMetadata({ ...metadata, companyName: e.target.value })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-[#0F172A] dark:text-slate-100 focus:border-[#2563EB] focus:outline-none"
@@ -592,15 +843,20 @@ export function UploadAndMapView({
 
           <div className="mt-4 pt-3.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
             <span className="text-xs text-slate-500 dark:text-slate-400">
-              IFRS 18 & IAS 7 engine recalculates live
+              {lines.length === 0
+                ? 'Upload or enter accounts to enable'
+                : lastExecutedAt
+                  ? `Last executed at ${lastExecutedAt}`
+                  : 'Ready to compile full report suite'}
             </span>
             <button
               type="button"
-              onClick={onProceedToStatements}
+              onClick={onExecuteReports}
               disabled={lines.length === 0}
-              className="px-4 py-2 rounded-lg bg-[#0F172A] dark:bg-[#2563EB] hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-blue-700 disabled:opacity-45 text-white text-xs font-semibold transition-colors whitespace-nowrap"
             >
-              View Financial Statements
+              <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+              Execute & Generate Reports
             </button>
           </div>
         </div>
@@ -666,6 +922,25 @@ export function UploadAndMapView({
             <Plus className="h-3.5 w-3.5" />
             Add Account
           </button>
+          {lines.length > 0 && (
+            <button
+              type="button"
+              onClick={onClearAllData}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 hover:text-[#EF4444] text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Clear Data
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onExecuteReports}
+            disabled={lines.length === 0}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0F172A] dark:bg-[#2563EB] hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-45 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+          >
+            <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+            Execute Reports
+          </button>
         </div>
       </div>
 
@@ -677,7 +952,7 @@ export function UploadAndMapView({
               Trial Balance Staging & IFRS 18 Account Mapping
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Edit amounts inline or override IFRS 18 categories and Fixed/Variable cost tags — statements recalculate instantly
+              Edit amounts inline or override IFRS 18 categories and Fixed/Variable cost tags before executing reports
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -726,7 +1001,9 @@ export function UploadAndMapView({
               {filteredLines.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-10 text-center text-slate-500 dark:text-slate-400">
-                    No trial balance rows match your current filter. Upload a file or load a sample dataset above.
+                    {lines.length === 0
+                      ? 'Workspace is empty. Upload a Trial Balance file, paste CSV/text, add accounts manually, or load a sample dataset above.'
+                      : 'No trial balance rows match your current filter.'}
                   </td>
                 </tr>
               ) : (
@@ -1166,6 +1443,141 @@ export function UploadAndMapView({
               ))}
             </div>
           )}
+        </div>
+      </div>
+
+      {/* Row 5: Pre-Execution Accounting Audit & Report Generation Panel */}
+      <div className="rounded-xl border border-[#E2E8F0] dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
+          <div className="flex items-center gap-2.5">
+            <ShieldCheck className="h-5 w-5 text-[#2563EB] shrink-0" aria-hidden="true" />
+            <div>
+              <h2 className="text-base font-semibold text-[#0F172A] dark:text-white">
+                Pre-Execution Accounting Audit & Report Generation
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Live IFRS 18 & IAS 7 readiness verification before generating statements, ratios, marginal costing, insights, and exports
+              </p>
+            </div>
+          </div>
+          {lastExecutedAt && (
+            <span className="text-xs font-medium text-[#10B981] fin-num">
+              Executed at {lastExecutedAt}
+            </span>
+          )}
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          {/* Check 1: Double-Entry Balance */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#0F172A] dark:text-white">
+                1. Double-Entry Balance
+              </span>
+              {lines.length === 0 ? (
+                <span className="text-[11px] font-medium text-slate-400">Pending</span>
+              ) : reconciliation.isBalanced ? (
+                <CheckCircle2 className="h-4 w-4 text-[#10B981] shrink-0" aria-hidden="true" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 text-[#EF4444] shrink-0" aria-hidden="true" />
+              )}
+            </div>
+            <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 fin-num">
+              {lines.length === 0
+                ? 'Awaiting trial balance lines'
+                : reconciliation.isBalanced
+                  ? `Balanced at ${formatCurrency(reconciliation.totalDebits, sym)}`
+                  : `Out of balance by ${formatCurrency(Math.abs(reconciliation.variance), sym)}`}
+            </p>
+          </div>
+
+          {/* Check 2: IFRS 18 Coverage */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#0F172A] dark:text-white">
+                2. IFRS 18 Coverage
+              </span>
+              {auditChecks.coverageStatus === 'idle' ? (
+                <span className="text-[11px] font-medium text-slate-400">Pending</span>
+              ) : auditChecks.coverageStatus === 'pass' ? (
+                <CheckCircle2 className="h-4 w-4 text-[#10B981] shrink-0" aria-hidden="true" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" aria-hidden="true" />
+              )}
+            </div>
+            <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 fin-num">
+              {lines.length === 0
+                ? 'Requires P&L and Balance Sheet accounts'
+                : `${auditChecks.pnlCount} P&L · ${auditChecks.bsCount} Balance Sheet accounts`}
+              {lines.length > 0 && !auditChecks.hasRevenue ? ' (No Revenue mapped)' : ''}
+              {lines.length > 0 && !auditChecks.hasAssets ? ' (No Assets mapped)' : ''}
+            </p>
+          </div>
+
+          {/* Check 3: CVP Cost Behavior */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#0F172A] dark:text-white">
+                3. CVP Cost Tagging
+              </span>
+              {auditChecks.cvpStatus === 'idle' ? (
+                <span className="text-[11px] font-medium text-slate-400">Pending</span>
+              ) : auditChecks.cvpStatus === 'pass' ? (
+                <CheckCircle2 className="h-4 w-4 text-[#10B981] shrink-0" aria-hidden="true" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" aria-hidden="true" />
+              )}
+            </div>
+            <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 fin-num">
+              {lines.length === 0
+                ? 'Tags expenses as Fixed / Variable'
+                : `${auditChecks.taggedExpenses}/${auditChecks.expenseCount} expense accounts tagged for Break-Even`}
+            </p>
+          </div>
+
+          {/* Check 4: IAS 7 Cash Flow Mode */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#0F172A] dark:text-white">
+                4. IAS 7 Cash Flow Mode
+              </span>
+              {lines.length === 0 ? (
+                <span className="text-[11px] font-medium text-slate-400">Pending</span>
+              ) : (
+                <CheckCircle2 className="h-4 w-4 text-[#10B981] shrink-0" aria-hidden="true" />
+              )}
+            </div>
+            <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400">
+              {openingBalances.enabled
+                ? 'Full Comparative IAS 7 & Fund Flow'
+                : 'Single-Period Indirect Cash Bridge'}
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            {lines.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearAllData}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 hover:text-[#EF4444] text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Remove Old Data & Start Blank
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={onExecuteReports}
+            disabled={lines.length === 0}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#2563EB] hover:bg-blue-700 disabled:opacity-45 text-white text-sm font-semibold transition-colors whitespace-nowrap"
+          >
+            <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+            Execute & Generate All Reports
+          </button>
         </div>
       </div>
     </div>

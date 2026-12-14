@@ -33,7 +33,7 @@ export const SUPPORTED_CURRENCIES: CurrencyOption[] = [
 
 const CURRENCY_REGEX = /(?:KShs?\.?|KES|₹|Rs\.?|INR|USD|\$|EUR|€|GBP|£|JPY|¥|AED|AUD|CAD|SGD|CHF)/gi;
 
-export function detectCurrencySymbol(text: string): { symbol: string; code: string } {
+export function detectExplicitCurrency(text: string): { symbol: string; code: string } | null {
   if (/\b(?:KES|KShs?\.?)\b/i.test(text) || /KShs?\.?\s*\d/i.test(text)) {
     return { symbol: 'KSh', code: 'KES' };
   }
@@ -42,7 +42,12 @@ export function detectCurrencySymbol(text: string): { symbol: string; code: stri
   if (/£|\bGBP\b/i.test(text)) return { symbol: '£', code: 'GBP' };
   if (/¥|\bJPY\b/i.test(text)) return { symbol: '¥', code: 'JPY' };
   if (/\bAED\b/i.test(text)) return { symbol: 'AED', code: 'AED' };
-  return { symbol: '$', code: 'USD' };
+  if (/\$|\bUSD\b/i.test(text)) return { symbol: '$', code: 'USD' };
+  return null;
+}
+
+export function detectCurrencySymbol(text: string): { symbol: string; code: string } {
+  return detectExplicitCurrency(text) ?? { symbol: '$', code: 'USD' };
 }
 
 export function parseFinancialNumber(raw: unknown): ParsedAmount {

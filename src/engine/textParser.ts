@@ -1,11 +1,12 @@
 import type { TrialBalanceLine } from '../types/financial';
 import { classifyAccountDeterministic } from './classifier';
-import { detectCurrencySymbol, parseFinancialNumber } from './numberParser';
+import { detectCurrencySymbol, detectExplicitCurrency, parseFinancialNumber } from './numberParser';
 
 export interface ParsedTrialBalanceResult {
   lines: TrialBalanceLine[];
   detectedCurrencySymbol: string;
   detectedCurrencyCode: string;
+  hasExplicitCurrency: boolean;
   detectedCompanyName?: string;
   detectedPeriod?: string;
   warnings: string[];
@@ -88,9 +89,10 @@ export function parseGridRows(
   sourceText = ''
 ): ParsedTrialBalanceResult {
   const warnings: string[] = [];
-  const { symbol, code } = detectCurrencySymbol(
-    sourceText || rows.slice(0, 20).map((r) => r.join(' ')).join('\n')
-  );
+  const currencySample = sourceText || rows.slice(0, 20).map((r) => r.join(' ')).join('\n');
+  const explicitCurrency = detectExplicitCurrency(currencySample);
+  const { symbol, code } = explicitCurrency ?? detectCurrencySymbol(currencySample);
+  const hasExplicitCurrency = Boolean(explicitCurrency);
 
   let detectedCompanyName: string | undefined;
   let detectedPeriod: string | undefined;
@@ -104,6 +106,7 @@ export function parseGridRows(
       lines: [],
       detectedCurrencySymbol: symbol,
       detectedCurrencyCode: code,
+      hasExplicitCurrency,
       warnings: ['No tabular data found in input.'],
     };
   }
@@ -309,6 +312,7 @@ export function parseGridRows(
     lines: parsedLines,
     detectedCurrencySymbol: symbol,
     detectedCurrencyCode: code,
+    hasExplicitCurrency,
     detectedCompanyName,
     detectedPeriod,
     warnings,
@@ -328,6 +332,7 @@ export function parsePlainTextTrialBalance(rawText: string): ParsedTrialBalanceR
       lines: [],
       detectedCurrencySymbol: '$',
       detectedCurrencyCode: 'USD',
+      hasExplicitCurrency: false,
       warnings: ['Input text is empty.'],
     };
   }

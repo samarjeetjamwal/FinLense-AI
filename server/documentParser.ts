@@ -11,6 +11,7 @@ export interface IngestionResponse {
   reconciliation: ReconciliationSummary;
   detectedCurrencySymbol: string;
   detectedCurrencyCode: string;
+  hasExplicitCurrency?: boolean;
   detectedCompanyName?: string;
   detectedPeriod?: string;
   parserMethod: 'deterministic_excel' | 'deterministic_csv_text' | 'deterministic_docx' | 'deterministic_pdf_text' | 'gemini_vision_ocr' | 'gemini_text_extraction';
@@ -76,6 +77,7 @@ export async function ingestUploadedFile(params: {
         reconciliation: computeReconciliation(parsed.lines),
         detectedCurrencySymbol: parsed.detectedCurrencySymbol,
         detectedCurrencyCode: parsed.detectedCurrencyCode,
+        hasExplicitCurrency: parsed.hasExplicitCurrency,
         detectedCompanyName: parsed.detectedCompanyName,
         detectedPeriod: parsed.detectedPeriod,
         parserMethod: 'deterministic_excel',
@@ -94,6 +96,7 @@ export async function ingestUploadedFile(params: {
       reconciliation: computeReconciliation(aiResult.lines),
       detectedCurrencySymbol: aiResult.currencySymbol || '$',
       detectedCurrencyCode: aiResult.currencyCode || 'USD',
+      hasExplicitCurrency: Boolean(aiResult.currencyCode),
       detectedCompanyName: aiResult.companyName,
       detectedPeriod: aiResult.reportingPeriod,
       parserMethod: 'gemini_text_extraction',
@@ -125,6 +128,7 @@ export async function ingestUploadedFile(params: {
             reconciliation: computeReconciliation(parsed.lines),
             detectedCurrencySymbol: parsed.detectedCurrencySymbol,
             detectedCurrencyCode: parsed.detectedCurrencyCode,
+            hasExplicitCurrency: parsed.hasExplicitCurrency,
             detectedCompanyName: parsed.detectedCompanyName,
             detectedPeriod: parsed.detectedPeriod,
             parserMethod: 'deterministic_docx',
@@ -141,6 +145,7 @@ export async function ingestUploadedFile(params: {
           reconciliation: computeReconciliation(detParsed.lines),
           detectedCurrencySymbol: detParsed.detectedCurrencySymbol,
           detectedCurrencyCode: detParsed.detectedCurrencyCode,
+          hasExplicitCurrency: detParsed.hasExplicitCurrency,
           detectedCompanyName: detParsed.detectedCompanyName,
           detectedPeriod: detParsed.detectedPeriod,
           parserMethod: 'deterministic_docx',
@@ -204,6 +209,7 @@ export async function ingestUploadedFile(params: {
           reconciliation: rec,
           detectedCurrencySymbol: detParsed.detectedCurrencySymbol,
           detectedCurrencyCode: detParsed.detectedCurrencyCode,
+          hasExplicitCurrency: detParsed.hasExplicitCurrency,
           detectedCompanyName: detParsed.detectedCompanyName,
           detectedPeriod: detParsed.detectedPeriod,
           parserMethod: 'deterministic_pdf_text',
@@ -284,6 +290,7 @@ export async function ingestRawText(
         reconciliation: computeReconciliation(parsed.lines),
         detectedCurrencySymbol: parsed.detectedCurrencySymbol,
         detectedCurrencyCode: parsed.detectedCurrencyCode,
+        hasExplicitCurrency: parsed.hasExplicitCurrency,
         detectedCompanyName: parsed.detectedCompanyName,
         detectedPeriod: parsed.detectedPeriod,
         parserMethod: 'deterministic_csv_text',
@@ -301,6 +308,7 @@ export async function ingestRawText(
     reconciliation: computeReconciliation(aiResult.lines),
     detectedCurrencySymbol: aiResult.currencySymbol || '$',
     detectedCurrencyCode: aiResult.currencyCode || 'USD',
+    hasExplicitCurrency: Boolean(aiResult.currencyCode),
     detectedCompanyName: aiResult.companyName,
     detectedPeriod: aiResult.reportingPeriod,
     parserMethod: 'gemini_text_extraction',

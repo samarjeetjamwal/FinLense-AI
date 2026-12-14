@@ -1662,3 +1662,22 @@ export function exportStatementCsv(
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   triggerBlobDownload(blob, `${slug}-${key}.csv`);
 }
+
+export function exportBlankTrialBalanceTemplateCsv(): void {
+  const csv = toCsv([
+    ['Account Code', 'Account Name', 'Debit', 'Credit', 'Prior Debit', 'Prior Credit'],
+    ['1010', 'Cash & Bank Balances', 0, 0, 0, 0],
+    ['1020', 'Trade Receivables', 0, 0, 0, 0],
+    ['1510', 'Property Plant & Equipment', 0, 0, 0, 0],
+    ['2010', 'Trade Payables', 0, 0, 0, 0],
+    ['2510', 'Long-Term Borrowings', 0, 0, 0, 0],
+    ['3010', 'Share Capital', 0, 0, 0, 0],
+    ['3020', 'Retained Earnings', 0, 0, 0, 0],
+    ['4010', 'Revenue from Operations', 0, 0, 0, 0],
+    ['5010', 'Cost of Goods Sold / Purchases', 0, 0, 0, 0],
+    ['6010', 'Operating Expenses (Salaries / Rent / Admin)', 0, 0, 0, 0],
+    ['8010', 'Finance Costs (Interest Expense)', 0, 0, 0, 0],
+  ]);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  triggerBlobDownload(blob, 'finlens-trial-balance-template.csv');
+}

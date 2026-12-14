@@ -8,10 +8,11 @@ import {
   Scale,
   Sparkles,
   Sun,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import type { ReconciliationSummary } from '../types/financial';
+import type { DataSource, ReconciliationSummary } from '../types/financial';
 import { SAMPLE_DATASETS, type SampleDataset } from '../engine/sampleData';
 
 export type NavSectionId =
@@ -26,9 +27,12 @@ interface SidebarProps {
   activeSection: NavSectionId;
   onSelectSection: (section: NavSectionId) => void;
   reconciliation: ReconciliationSummary;
+  dataSource: DataSource;
+  reportsExecuted: boolean;
   isDark: boolean;
   onToggleTheme: () => void;
   onLoadSample: (dataset: SampleDataset) => void;
+  onClearData: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -50,12 +54,33 @@ export function Sidebar({
   activeSection,
   onSelectSection,
   reconciliation,
+  dataSource,
+  reportsExecuted,
   isDark,
   onToggleTheme,
   onLoadSample,
+  onClearData,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
+  const datasetStatusLabel =
+    dataSource === 'blank' || reconciliation.lineCount === 0
+      ? 'Blank Workspace'
+      : dataSource === 'sample'
+        ? 'Sample Dataset'
+        : reportsExecuted
+          ? 'Reports Executed'
+          : 'Staged · Pending Run';
+
+  const datasetStatusClass =
+    dataSource === 'blank' || reconciliation.lineCount === 0
+      ? 'text-slate-400'
+      : dataSource === 'sample'
+        ? 'text-amber-400'
+        : reportsExecuted
+          ? 'text-[#10B981]'
+          : 'text-sky-400';
+
   const sidebarContent = (
     <div className="flex h-full flex-col bg-[#0F172A] text-slate-100 select-none">
       {/* Brand Header */}
@@ -129,11 +154,32 @@ export function Sidebar({
               </button>
             ))}
           </div>
+
+          {reconciliation.lineCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                onClearData();
+                onCloseMobile();
+              }}
+              className="mt-3 w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-rose-500/30 bg-rose-950/30 hover:bg-rose-950/60 hover:border-rose-500/50 text-xs font-medium text-rose-300 transition-colors focus-visible:outline-2 focus-visible:outline-rose-500"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Clear Old Data</span>
+            </button>
+          )}
         </div>
       </nav>
 
-      {/* Bottom Controls: Ledger Balance Summary & Theme Switch */}
-      <div className="p-4 border-t border-slate-800/80 space-y-3">
+      {/* Bottom Controls: Dataset Status, Ledger Balance & Theme Switch */}
+      <div className="p-4 border-t border-slate-800/80 space-y-2.5">
+        <div className="text-xs text-slate-400 flex items-center justify-between px-1">
+          <span>Workspace</span>
+          <span className={`font-semibold ${datasetStatusClass}`}>
+            {datasetStatusLabel}
+          </span>
+        </div>
+
         <div className="text-xs text-slate-400 flex items-center justify-between px-1">
           <span>Ledger Status</span>
           <span

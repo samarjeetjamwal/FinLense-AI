@@ -7,6 +7,7 @@ import {
 } from './financialEngine';
 import {
   detectCurrencySymbol,
+  detectExplicitCurrency,
   formatCurrency,
   parseFinancialNumber,
 } from './numberParser';
@@ -55,12 +56,26 @@ test('parsePlainTextTrialBalance extracts CSV and raw text rows and skips totals
 
   const parsed = parsePlainTextTrialBalance(csv);
   assert.equal(parsed.lines.length, 2);
+  assert.equal(parsed.hasExplicitCurrency, false);
   const rec = computeReconciliation(parsed.lines);
   assert.equal(rec.isBalanced, true);
   assert.equal(rec.totalDebits, 150000);
   assert.equal(rec.totalCredits, 150000);
   assert.equal(parsed.lines[0].category, 'Current Assets');
   assert.equal(parsed.lines[1].category, 'Revenue');
+
+  // Explicit currency detection distinguishes plain numbers from explicit markers
+  assert.equal(detectExplicitCurrency('Code,Account,Debit,Credit\n1010,Cash,150000,0'), null);
+  assert.deepEqual(detectExplicitCurrency('Trial Balance (INR)\n1010,Cash,₹150000,0'), {
+    symbol: '₹',
+    code: 'INR',
+  });
+  const inrParsed = parsePlainTextTrialBalance(
+    'Acme India Pvt Ltd\nFY 2025-26\nCode,Account Name,Debit (INR),Credit (INR)\n1010,Cash,500000,0\n4010,Sales Revenue,0,500000'
+  );
+  assert.equal(inrParsed.hasExplicitCurrency, true);
+  assert.equal(inrParsed.detectedCurrencyCode, 'INR');
+  assert.equal(inrParsed.detectedCompanyName, 'Acme India Pvt Ltd');
 });
 
 test('Meridian sample obeys double-entry identity, IFRS 18 subtotals, and exact IAS 7 Cash Flow reconciliation', () => {

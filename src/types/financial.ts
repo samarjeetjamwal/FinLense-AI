@@ -366,3 +366,17 @@ export interface ComputedFinancialPackage {
   duPont: DuPontAnalysis;
   altmanZ: AltmanZScore;
 }
+
+export type DataSource = 'sample' | 'uploaded' | 'manual' | 'blank';
+
+export interface IngestedTrialBalancePayload {
+  lines: TrialBalanceLine[];
+  detectedCurrencySymbol?: string;
+  detectedCurrencyCode?: string;
+  hasExplicitCurrency?: boolean;
+  detectedCompanyName?: string;
+  detectedPeriod?: string;
+  sourceLabel: string;
+  sourceFileName?: string;
+}
+
