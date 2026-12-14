@@ -158,7 +158,7 @@ export function formatCurrency(
     return isNeg ? `-${prefix}${formatted}` : `${prefix}${formatted}`;
   }
 
-  const locale = cleanSym === '₹' ? 'en-IN' : 'en-US';
+  const locale = cleanSym === '₹' || cleanSym === 'INR' || cleanSym === 'Rs.' ? 'en-IN' : 'en-US';
   const numStr = absVal.toLocaleString(locale, {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,

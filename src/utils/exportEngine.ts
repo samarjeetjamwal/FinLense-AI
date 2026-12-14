@@ -613,199 +613,699 @@ export async function exportFormulaExcelWorkbook(params: {
 // =============================================================================
 // 2. FORMATTED EXECUTIVE PDF REPORT (.pdf) — IFRS 18 & IAS 7 COMPLIANT
 // =============================================================================
-export function exportExecutivePdfReport(params: {
+
+/**
+ * jsPDF built-in fonts (Helvetica/Courier) use WinAnsiEncoding (Latin-1).
+ * Sanitize non-WinAnsi Unicode symbols (₹, ≥, ≤, –, —, ·, ×, ÷, −) so
+ * numbers, headers, and benchmarks always render sharp and never garble.
+ */
+function pdfSafeText(value: string | null | undefined): string {
+  return String(value ?? '')
+    .replace(/₹/g, 'INR ')
+    .replace(/€/g, 'EUR ')
+    .replace(/≥/g, '>=')
+    .replace(/≤/g, '<=')
+    .replace(/[–—]/g, '-')
+    .replace(/−/g, '-')
+    .replace(/×/g, 'x')
+    .replace(/÷/g, '/')
+    .replace(/·/g, '|')
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/•/g, '-')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function pdfCurrencySymbol(metadata: CompanyMetadata): string {
+  const code = (metadata.currencyCode || 'USD').toUpperCase();
+  if (code === 'USD') return '$';
+  if (code === 'GBP') return '£';
+  if (code === 'INR') return 'INR';
+  if (code === 'EUR') return 'EUR';
+  if (code === 'KES') return 'KSh';
+  if (code === 'AED') return 'AED';
+  return pdfSafeText(metadata.currencySymbol || code);
+}
+
+function pdfAmt(amount: number | null | undefined, sym: string, accountingNegative = true): string {
+  return pdfSafeText(formatCurrency(amount, sym, { accountingNegative }));
+}
+
+export function buildExecutivePdfDocument(params: {
   metadata: CompanyMetadata;
   pkg: ComputedFinancialPackage;
   commentary: ExecutiveCommentary | null;
-}): void {
+}): jsPDF {
   const { metadata, pkg, commentary } = params;
-  const sym = metadata.currencySymbol;
+  const pdfSym = pdfCurrencySymbol(metadata);
   const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
-  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageWidth = doc.internal.pageSize.getWidth(); // 595.28 pt
+  const pageHeight = doc.internal.pageSize.getHeight(); // 841.89 pt
+  const marginX = 36;
+  const contentWidth = pageWidth - marginX * 2; // ~523 pt
 
-  // Header Banner
-  doc.setFillColor(15, 23, 42);
-  doc.rect(0, 0, pageWidth, 88, 'F');
+  const NAVY: [number, number, number] = [15, 23, 42];
+  const INDIGO: [number, number, number] = [37, 99, 235];
+  const SLATE_DARK: [number, number, number] = [30, 41, 59];
+  const SLATE_MUTED: [number, number, number] = [100, 116, 139];
+  const BORDER: [number, number, number] = [226, 232, 240];
+  const ZEBRA: [number, number, number] = [248, 250, 252];
+  const SUBTOTAL_BG: [number, number, number] = [241, 245, 249];
+  const CAT_BG: [number, number, number] = [239, 246, 255];
+  const TOTAL_BG: [number, number, number] = [226, 232, 240];
+  const CRIMSON: [number, number, number] = [185, 28, 28];
+  const EMERALD: [number, number, number] = [5, 150, 105];
+  const AMBER: [number, number, number] = [180, 83, 9];
+
+  const getLastY = () =>
+    (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 120;
+
+  // ---------------------------------------------------------------------------
+  // COVER HEADER BANNER
+  // ---------------------------------------------------------------------------
+  doc.setFillColor(...NAVY);
+  doc.rect(0, 0, pageWidth, 86, 'F');
+  doc.setFillColor(...INDIGO);
+  doc.rect(0, 86, pageWidth, 3, 'F');
+
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(18);
-  doc.text('FinLens AI — Executive Financial Report', 40, 36);
+  doc.setFontSize(17);
+  doc.text('FinLens AI - Executive Financial Report', marginX, 34);
+
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(10);
-  doc.text(`${metadata.companyName}  |  ${metadata.reportingPeriod}`, 40, 56);
-  doc.setTextColor(148, 163, 184);
-  doc.setFontSize(8.5);
+  doc.setFontSize(10.5);
   doc.text(
-    `Prepared in conformity with IFRS 18 & IAS 7 (Amended)  ·  Currency: ${metadata.currencyCode} (${sym})  ·  Generated ${new Date().toLocaleDateString()}`,
-    40,
-    73
+    pdfSafeText(`${metadata.companyName}  |  ${metadata.reportingPeriod}`),
+    marginX,
+    54
   );
 
-  let y = 108;
+  doc.setTextColor(148, 163, 184);
+  doc.setFontSize(8.5);
+  const currencyBannerLabel =
+    metadata.currencyCode.toUpperCase() === pdfSym.toUpperCase()
+      ? metadata.currencyCode
+      : `${metadata.currencyCode} (${pdfSym})`;
+  doc.text(
+    pdfSafeText(
+      `IFRS 18 & IAS 7 (Amended) Compliant  |  Reporting Currency: ${currencyBannerLabel}  |  Generated: ${new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })}`
+    ),
+    marginX,
+    72
+  );
 
-  const sectionTitle = (title: string) => {
-    if (y > 700) {
-      doc.addPage();
-      y = 48;
-    }
-    doc.setTextColor(15, 23, 42);
+  // ---------------------------------------------------------------------------
+  // EXECUTIVE KPI SNAPSHOT STRIP (6 BOXES ON PAGE 1)
+  // ---------------------------------------------------------------------------
+  let y = 104;
+  const grossMarginRatio = pkg.ratios.find((r) => r.id === 'gross-margin');
+  const currentRatio = pkg.ratios.find((r) => r.id === 'current-ratio');
+
+  const kpiCards = [
+    {
+      label: 'OPERATING REVENUE',
+      value: pdfSafeText(formatCurrency(pkg.incomeStatement.revenueFromOperations, pdfSym, { compact: true })),
+      sub: `Total: ${pdfSafeText(formatCurrency(pkg.incomeStatement.totalRevenue, pdfSym, { compact: true }))}`,
+    },
+    {
+      label: 'NET PROFIT (PAT)',
+      value: pdfSafeText(formatCurrency(pkg.incomeStatement.netProfit, pdfSym, { compact: true })),
+      sub: `Op. Profit: ${pdfSafeText(formatCurrency(pkg.incomeStatement.operatingProfit, pdfSym, { compact: true }))}`,
+    },
+    {
+      label: 'GROSS MARGIN',
+      value: grossMarginRatio?.formattedValue ?? 'N/A',
+      sub: `EBITDA: ${pdfSafeText(formatCurrency(pkg.incomeStatement.ebitda, pdfSym, { compact: true }))}`,
+    },
+    {
+      label: 'CURRENT RATIO',
+      value: currentRatio?.formattedValue ?? 'N/A',
+      sub: `Assets: ${pdfSafeText(formatCurrency(pkg.balanceSheet.totalAssets, pdfSym, { compact: true }))}`,
+    },
+    {
+      label: 'BREAK-EVEN SALES',
+      value: pdfSafeText(formatCurrency(pkg.marginalCosting.breakEvenSales, pdfSym, { compact: true })),
+      sub: `P/V Ratio: ${formatPct(pkg.marginalCosting.pvRatioPct)}`,
+    },
+    {
+      label: 'MARGIN OF SAFETY',
+      value: formatPct(pkg.marginalCosting.marginOfSafetyPct),
+      sub: pdfSafeText(formatCurrency(pkg.marginalCosting.marginOfSafetyValue, pdfSym, { compact: true })),
+    },
+  ];
+
+  const cardGap = 8;
+  const cardWidth = (contentWidth - cardGap * 2) / 3;
+  const cardHeight = 46;
+
+  kpiCards.forEach((card, i) => {
+    const col = i % 3;
+    const row = Math.floor(i / 3);
+    const cx = marginX + col * (cardWidth + cardGap);
+    const cy = y + row * (cardHeight + cardGap);
+
+    doc.setFillColor(...ZEBRA);
+    doc.setDrawColor(...BORDER);
+    doc.setLineWidth(0.6);
+    doc.roundedRect(cx, cy, cardWidth, cardHeight, 4, 4, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.setTextColor(...SLATE_MUTED);
+    doc.text(card.label, cx + 9, cy + 13);
+
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(12);
-    doc.text(title, 40, y);
-    y += 8;
+    doc.setTextColor(...NAVY);
+    doc.text(card.value, cx + 9, cy + 28);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(...SLATE_MUTED);
+    doc.text(card.sub, cx + 9, cy + 40);
+  });
+
+  y += cardHeight * 2 + cardGap + 20;
+
+  const ensureSpace = (neededPt: number) => {
+    if (y + neededPt > pageHeight - 48) {
+      doc.addPage();
+      y = 44;
+    }
   };
 
-  // 1. IFRS 18 Statement of Profit or Loss
-  sectionTitle('1. Statement of Profit or Loss (IFRS 18)');
+  const sectionTitle = (title: string, subtitle?: string) => {
+    ensureSpace(100);
+    doc.setFillColor(...INDIGO);
+    doc.rect(marginX, y - 10, 3, 13, 'F');
+    doc.setTextColor(...NAVY);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11.5);
+    doc.text(pdfSafeText(title), marginX + 9, y);
+    if (subtitle) {
+      y += 12;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(...SLATE_MUTED);
+      doc.text(pdfSafeText(subtitle), marginX + 9, y);
+    }
+    y += 10;
+  };
+
+  const baseTableConfig = {
+    margin: { left: marginX, right: marginX, bottom: 44 },
+    tableLineColor: BORDER,
+    tableLineWidth: 0.5,
+    styles: {
+      font: 'helvetica' as const,
+      fontSize: 8.5,
+      textColor: SLATE_DARK,
+      cellPadding: { top: 4.5, right: 6, bottom: 4.5, left: 6 },
+      lineColor: BORDER,
+      lineWidth: 0.35,
+      valign: 'middle' as const,
+    },
+    headStyles: {
+      fillColor: NAVY,
+      textColor: [255, 255, 255] as [number, number, number],
+      fontStyle: 'bold' as const,
+      fontSize: 8.5,
+      cellPadding: { top: 6, right: 6, bottom: 6, left: 6 },
+    },
+    alternateRowStyles: {
+      fillColor: ZEBRA,
+    },
+  };
+
+  // ---------------------------------------------------------------------------
+  // 1. IFRS 18 STATEMENT OF PROFIT OR LOSS
+  // ---------------------------------------------------------------------------
+  sectionTitle(
+    '1. Statement of Profit or Loss (IFRS 18)',
+    'Defined Operating, Investing, Financing, and Income Taxes categories with mandatory IFRS 18 subtotals'
+  );
   autoTable(doc, {
+    ...baseTableConfig,
     startY: y,
-    margin: { left: 40, right: 40 },
-    head: [['Line Item / IFRS 18 Category', `Amount (${sym})`, '% of Rev', 'Reference']],
+    head: [['Line Item / IFRS 18 Category', `Amount (${pdfSym})`, '% of Rev', 'Standard Ref']],
     body: pkg.incomeStatement.lines.map((l) =>
       l.isCategoryHeader
-        ? [l.label, '', '', l.ifrsTag ?? '']
+        ? [pdfSafeText(l.label), '', '', pdfSafeText(l.ifrsTag ?? '')]
         : [
-            `${'  '.repeat(l.indent ?? 0)}${l.label}`,
-            formatCurrency(l.amount, sym, { accountingNegative: true }),
+            `${'   '.repeat(l.indent ?? 0)}${pdfSafeText(l.label)}`,
+            pdfAmt(l.amount, pdfSym, true),
             formatPct(l.pctOfBase),
-            l.ifrsTag ?? '',
+            pdfSafeText(l.ifrsTag ?? ''),
           ]
     ),
-    headStyles: { fillColor: [15, 23, 42], textColor: 255, fontSize: 8.5 },
-    bodyStyles: { fontSize: 8, textColor: [30, 41, 59] },
     columnStyles: {
-      1: { halign: 'right', font: 'courier' },
-      2: { halign: 'right', font: 'courier' },
+      0: { cellWidth: contentWidth - 110 - 54 - 92 },
+      1: { cellWidth: 110, halign: 'right' },
+      2: { cellWidth: 54, halign: 'right' },
+      3: { cellWidth: 92, halign: 'left', fontSize: 7.5, textColor: SLATE_MUTED },
     },
     didParseCell: (data) => {
+      if (data.section === 'head' && (data.column.index === 1 || data.column.index === 2)) {
+        data.cell.styles.halign = 'right';
+      }
       const line = pkg.incomeStatement.lines[data.row.index];
       if (data.section === 'body' && line) {
         if (line.isCategoryHeader) {
-          data.cell.styles.fillColor = [239, 246, 255];
-          data.cell.styles.textColor = [37, 99, 235];
+          data.cell.styles.fillColor = CAT_BG;
+          data.cell.styles.textColor = INDIGO;
           data.cell.styles.fontStyle = 'bold';
-        } else if (line.isTotal || line.isSubtotal) {
-          data.cell.styles.fillColor = [241, 245, 249];
+        } else if (line.isTotal) {
+          data.cell.styles.fillColor = TOTAL_BG;
+          data.cell.styles.textColor = NAVY;
+          data.cell.styles.fontStyle = 'bold';
+        } else if (line.isSubtotal) {
+          data.cell.styles.fillColor = SUBTOTAL_BG;
+          data.cell.styles.textColor = NAVY;
+          data.cell.styles.fontStyle = 'bold';
+        } else if (data.column.index === 1 && line.amount < -0.005) {
+          data.cell.styles.textColor = CRIMSON;
+        }
+      }
+    },
+  });
+  y = getLastY() + 22;
+
+  // ---------------------------------------------------------------------------
+  // 2. STATEMENT OF FINANCIAL POSITION (BALANCE SHEET — IFRS 18)
+  // ---------------------------------------------------------------------------
+  sectionTitle(
+    '2. Statement of Financial Position (Balance Sheet - IFRS 18)',
+    pkg.balanceSheet.isBalanced
+      ? `Balance Verified: Total Assets (${pdfAmt(pkg.balanceSheet.totalAssets, pdfSym)}) = Total Equity & Liabilities (${pdfAmt(pkg.balanceSheet.totalEquityAndLiabilities, pdfSym)})`
+      : `Balance Variance Detected: ${pdfAmt(pkg.balanceSheet.balanceDifference, pdfSym)}`
+  );
+
+  interface StyledRowMeta {
+    kind: 'section' | 'subtotal' | 'total' | 'normal';
+    isNeg?: boolean;
+  }
+  const bsMeta: StyledRowMeta[] = [];
+  const bsBody: string[][] = [];
+
+  bsMeta.push({ kind: 'section' });
+  bsBody.push(['ASSETS (NON-CURRENT & CURRENT)', '', '']);
+  for (const l of pkg.balanceSheet.assetsLines) {
+    bsMeta.push({
+      kind: l.isTotal ? 'total' : l.isSubtotal ? 'subtotal' : 'normal',
+      isNeg: l.amount < -0.005,
+    });
+    bsBody.push([
+      `${'   '.repeat(l.indent ?? 0)}${pdfSafeText(l.label)}`,
+      pdfAmt(l.amount, pdfSym, true),
+      formatPct(l.pctOfBase),
+    ]);
+  }
+
+  bsMeta.push({ kind: 'section' });
+  bsBody.push(['EQUITY & LIABILITIES', '', '']);
+  for (const l of pkg.balanceSheet.equityAndLiabilitiesLines) {
+    bsMeta.push({
+      kind: l.isTotal ? 'total' : l.isSubtotal ? 'subtotal' : 'normal',
+      isNeg: l.amount < -0.005,
+    });
+    bsBody.push([
+      `${'   '.repeat(l.indent ?? 0)}${pdfSafeText(l.label)}`,
+      pdfAmt(l.amount, pdfSym, true),
+      formatPct(l.pctOfBase),
+    ]);
+  }
+
+  autoTable(doc, {
+    ...baseTableConfig,
+    startY: y,
+    head: [['Account Group / Line Item', `Amount (${pdfSym})`, '% of Assets']],
+    body: bsBody,
+    columnStyles: {
+      0: { cellWidth: contentWidth - 120 - 65 },
+      1: { cellWidth: 120, halign: 'right' },
+      2: { cellWidth: 65, halign: 'right' },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'head' && (data.column.index === 1 || data.column.index === 2)) {
+        data.cell.styles.halign = 'right';
+      }
+      const meta = bsMeta[data.row.index];
+      if (data.section === 'body' && meta) {
+        if (meta.kind === 'section') {
+          data.cell.styles.fillColor = CAT_BG;
+          data.cell.styles.textColor = INDIGO;
+          data.cell.styles.fontStyle = 'bold';
+        } else if (meta.kind === 'total') {
+          data.cell.styles.fillColor = TOTAL_BG;
+          data.cell.styles.textColor = NAVY;
+          data.cell.styles.fontStyle = 'bold';
+        } else if (meta.kind === 'subtotal') {
+          data.cell.styles.fillColor = SUBTOTAL_BG;
+          data.cell.styles.textColor = NAVY;
+          data.cell.styles.fontStyle = 'bold';
+        } else if (data.column.index === 1 && meta.isNeg) {
+          data.cell.styles.textColor = CRIMSON;
+        }
+      }
+    },
+  });
+  y = getLastY() + 22;
+
+  // ---------------------------------------------------------------------------
+  // 3. STATEMENT OF CASH FLOWS (IAS 7 AS AMENDED BY IFRS 18)
+  // ---------------------------------------------------------------------------
+  sectionTitle(
+    '3. Statement of Cash Flows (IAS 7 - Indirect Method)',
+    pkg.cashFlow.mode === 'comparative'
+      ? 'Full Multi-Period Reconciliation starting from IFRS 18 Operating Profit'
+      : 'Single-Period Estimated Cash Bridge starting from IFRS 18 Operating Profit'
+  );
+
+  const cfMeta: StyledRowMeta[] = [];
+  const cfBody: string[][] = [];
+
+  const pushCfSection = (title: string, items: typeof pkg.cashFlow.operatingActivities) => {
+    cfMeta.push({ kind: 'section' });
+    cfBody.push([title, '']);
+    for (const l of items) {
+      cfMeta.push({
+        kind: l.isTotal ? 'total' : l.isSubtotal ? 'subtotal' : 'normal',
+        isNeg: l.amount < -0.005,
+      });
+      cfBody.push([
+        `${'   '.repeat(l.indent ?? 0)}${pdfSafeText(l.label)}`,
+        pdfAmt(l.amount, pdfSym, true),
+      ]);
+    }
+  };
+
+  pushCfSection('A. Cash Flows from Operating Activities (IAS 7.18)', pkg.cashFlow.operatingActivities);
+  pushCfSection('B. Cash Flows from Investing Activities (IAS 7.34A)', pkg.cashFlow.investingActivities);
+  pushCfSection('C. Cash Flows from Financing Activities (IAS 7.34A)', pkg.cashFlow.financingActivities);
+
+  cfMeta.push({ kind: 'subtotal', isNeg: pkg.cashFlow.netChangeInCash < -0.005 });
+  cfBody.push(['Net Increase / (Decrease) in Cash & Equivalents (A + B + C)', pdfAmt(pkg.cashFlow.netChangeInCash, pdfSym, true)]);
+  cfMeta.push({ kind: 'normal' });
+  cfBody.push(['Add: Opening Cash and Cash Equivalents', pdfAmt(pkg.cashFlow.openingCash, pdfSym, true)]);
+  cfMeta.push({ kind: 'total' });
+  cfBody.push(['Closing Cash and Cash Equivalents', pdfAmt(pkg.cashFlow.closingCash, pdfSym, true)]);
+
+  autoTable(doc, {
+    ...baseTableConfig,
+    startY: y,
+    head: [['Cash Flow Activity', `Amount (${pdfSym})`]],
+    body: cfBody,
+    columnStyles: {
+      0: { cellWidth: contentWidth - 130 },
+      1: { cellWidth: 130, halign: 'right' },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'head' && data.column.index === 1) {
+        data.cell.styles.halign = 'right';
+      }
+      const meta = cfMeta[data.row.index];
+      if (data.section === 'body' && meta) {
+        if (meta.kind === 'section') {
+          data.cell.styles.fillColor = CAT_BG;
+          data.cell.styles.textColor = INDIGO;
+          data.cell.styles.fontStyle = 'bold';
+        } else if (meta.kind === 'total') {
+          data.cell.styles.fillColor = TOTAL_BG;
+          data.cell.styles.textColor = NAVY;
+          data.cell.styles.fontStyle = 'bold';
+        } else if (meta.kind === 'subtotal') {
+          data.cell.styles.fillColor = SUBTOTAL_BG;
+          data.cell.styles.textColor = NAVY;
+          data.cell.styles.fontStyle = 'bold';
+        } else if (data.column.index === 1 && meta.isNeg) {
+          data.cell.styles.textColor = CRIMSON;
+        }
+      }
+    },
+  });
+  y = getLastY() + 22;
+
+  // ---------------------------------------------------------------------------
+  // 4. FUND FLOW STATEMENT (SOURCES & APPLICATIONS + WORKING CAPITAL CHANGE)
+  // ---------------------------------------------------------------------------
+  sectionTitle(
+    '4. Fund Flow Statement (Sources & Applications of Funds)',
+    `Net Working Capital Change: ${pdfAmt(pkg.fundFlow.netChangeInWC, pdfSym, true)} (Opening NWC: ${pdfAmt(pkg.fundFlow.openingNWC, pdfSym)} -> Closing NWC: ${pdfAmt(pkg.fundFlow.closingNWC, pdfSym)})`
+  );
+
+  const ffMeta: StyledRowMeta[] = [];
+  const ffBody: string[][] = [];
+
+  ffMeta.push({ kind: 'section' });
+  ffBody.push(['SOURCES OF FUNDS', '']);
+  for (const s of pkg.fundFlow.sourcesOfFunds) {
+    ffMeta.push({ kind: 'normal' });
+    ffBody.push([`   ${pdfSafeText(s.label)}`, pdfAmt(s.amount, pdfSym, true)]);
+  }
+  ffMeta.push({ kind: 'subtotal' });
+  ffBody.push(['Total Sources of Funds', pdfAmt(pkg.fundFlow.totalSources, pdfSym, true)]);
+
+  ffMeta.push({ kind: 'section' });
+  ffBody.push(['APPLICATIONS OF FUNDS', '']);
+  for (const a of pkg.fundFlow.applicationsOfFunds) {
+    ffMeta.push({ kind: 'normal' });
+    ffBody.push([`   ${pdfSafeText(a.label)}`, pdfAmt(a.amount, pdfSym, true)]);
+  }
+  ffMeta.push({ kind: 'total' });
+  ffBody.push(['Total Applications of Funds', pdfAmt(pkg.fundFlow.totalApplications, pdfSym, true)]);
+
+  autoTable(doc, {
+    ...baseTableConfig,
+    startY: y,
+    head: [['Fund Flow Component', `Amount (${pdfSym})`]],
+    body: ffBody,
+    columnStyles: {
+      0: { cellWidth: contentWidth - 130 },
+      1: { cellWidth: 130, halign: 'right' },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'head' && data.column.index === 1) {
+        data.cell.styles.halign = 'right';
+      }
+      const meta = ffMeta[data.row.index];
+      if (data.section === 'body' && meta) {
+        if (meta.kind === 'section') {
+          data.cell.styles.fillColor = CAT_BG;
+          data.cell.styles.textColor = INDIGO;
+          data.cell.styles.fontStyle = 'bold';
+        } else if (meta.kind === 'total') {
+          data.cell.styles.fillColor = TOTAL_BG;
+          data.cell.styles.textColor = NAVY;
+          data.cell.styles.fontStyle = 'bold';
+        } else if (meta.kind === 'subtotal') {
+          data.cell.styles.fillColor = SUBTOTAL_BG;
+          data.cell.styles.textColor = NAVY;
           data.cell.styles.fontStyle = 'bold';
         }
       }
     },
   });
-  y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 22;
+  y = getLastY() + 22;
 
-  // 2. Statement of Financial Position
-  sectionTitle('2. Statement of Financial Position (Balance Sheet — IFRS 18)');
-  const bsCombined = [
-    ['ASSETS', '', ''],
-    ...pkg.balanceSheet.assetsLines.map((l) => [
-      `${'  '.repeat(l.indent ?? 0)}${l.label}`,
-      formatCurrency(l.amount, sym, { accountingNegative: true }),
-      formatPct(l.pctOfBase),
+  // ---------------------------------------------------------------------------
+  // 5. COMPREHENSIVE FINANCIAL RATIO ANALYSIS SUITE
+  // ---------------------------------------------------------------------------
+  sectionTitle(
+    '5. Financial Ratio Analysis Suite',
+    'Liquidity, Profitability, Solvency & Efficiency ratios with institutional health benchmarks'
+  );
+  autoTable(doc, {
+    ...baseTableConfig,
+    startY: y,
+    head: [['Category', 'Financial Ratio', 'Computed', 'Status', 'Benchmark']],
+    body: pkg.ratios.map((r) => [
+      pdfSafeText(r.category),
+      pdfSafeText(r.name),
+      pdfSafeText(
+        r.unit === 'currency' && r.value !== null
+          ? formatCurrency(r.value, pdfSym, { compact: true })
+          : r.formattedValue
+      ),
+      pdfSafeText(r.health),
+      pdfSafeText(r.benchmark),
     ]),
-    ['EQUITY & LIABILITIES', '', ''],
-    ...pkg.balanceSheet.equityAndLiabilitiesLines.map((l) => [
-      `${'  '.repeat(l.indent ?? 0)}${l.label}`,
-      formatCurrency(l.amount, sym, { accountingNegative: true }),
-      formatPct(l.pctOfBase),
-    ]),
-  ];
-  autoTable(doc, {
-    startY: y,
-    margin: { left: 40, right: 40 },
-    head: [['Account Group', `Amount (${sym})`, '% of Assets']],
-    body: bsCombined,
-    headStyles: { fillColor: [15, 23, 42], textColor: 255, fontSize: 8.5 },
-    bodyStyles: { fontSize: 8, textColor: [30, 41, 59] },
-    columnStyles: { 1: { halign: 'right', font: 'courier' }, 2: { halign: 'right', font: 'courier' } },
+    columnStyles: {
+      0: { cellWidth: 74, fontStyle: 'bold', textColor: SLATE_MUTED, fontSize: 8 },
+      1: { cellWidth: contentWidth - 74 - 92 - 58 - 84 },
+      2: { cellWidth: 92, halign: 'right', fontStyle: 'bold', textColor: NAVY },
+      3: { cellWidth: 58, halign: 'center', fontStyle: 'bold', fontSize: 8 },
+      4: { cellWidth: 84, halign: 'right', textColor: SLATE_MUTED, fontSize: 8 },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'head') {
+        if (data.column.index === 2 || data.column.index === 4) data.cell.styles.halign = 'right';
+        if (data.column.index === 3) data.cell.styles.halign = 'center';
+      }
+      if (data.section === 'body' && data.column.index === 3) {
+        const health = pkg.ratios[data.row.index]?.health;
+        if (health === 'Healthy') data.cell.styles.textColor = EMERALD;
+        else if (health === 'Caution') data.cell.styles.textColor = AMBER;
+        else if (health === 'Risk') data.cell.styles.textColor = CRIMSON;
+        else data.cell.styles.textColor = SLATE_MUTED;
+      }
+    },
   });
-  y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 22;
+  y = getLastY() + 22;
 
-  // 3. Statement of Cash Flows (IAS 7 as amended by IFRS 18)
-  sectionTitle('3. Statement of Cash Flows (IAS 7 — Indirect Method)');
-  const cfRows = [
-    ['Operating Activities', ''],
-    ...pkg.cashFlow.operatingActivities.map((l) => [l.label, formatCurrency(l.amount, sym, { accountingNegative: true })]),
-    ['Investing Activities', ''],
-    ...pkg.cashFlow.investingActivities.map((l) => [l.label, formatCurrency(l.amount, sym, { accountingNegative: true })]),
-    ['Financing Activities', ''],
-    ...pkg.cashFlow.financingActivities.map((l) => [l.label, formatCurrency(l.amount, sym, { accountingNegative: true })]),
-    ['Net Change in Cash & Equivalents', formatCurrency(pkg.cashFlow.netChangeInCash, sym, { accountingNegative: true })],
-    ['Opening Cash and Cash Equivalents', formatCurrency(pkg.cashFlow.openingCash, sym, { accountingNegative: true })],
-    ['Closing Cash and Cash Equivalents', formatCurrency(pkg.cashFlow.closingCash, sym, { accountingNegative: true })],
-  ];
-  autoTable(doc, {
-    startY: y,
-    margin: { left: 40, right: 40 },
-    head: [['Cash Flow Line Item', `Amount (${sym})`]],
-    body: cfRows,
-    headStyles: { fillColor: [15, 23, 42], textColor: 255, fontSize: 8.5 },
-    bodyStyles: { fontSize: 8, textColor: [30, 41, 59] },
-    columnStyles: { 1: { halign: 'right', font: 'courier' } },
-  });
-  y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 22;
-
-  // 4. Financial Ratio Analysis Suite
-  sectionTitle('4. Financial Ratio Analysis Suite');
-  autoTable(doc, {
-    startY: y,
-    margin: { left: 40, right: 40 },
-    head: [['Category', 'Ratio', 'Value', 'Health', 'Benchmark']],
-    body: pkg.ratios.map((r) => [r.category, r.name, r.formattedValue, r.health, r.benchmark]),
-    headStyles: { fillColor: [15, 23, 42], textColor: 255, fontSize: 8.5 },
-    bodyStyles: { fontSize: 7.8, textColor: [30, 41, 59] },
-    columnStyles: { 2: { halign: 'right', font: 'courier' } },
-  });
-  y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 22;
-
-  // 5. Marginal Costing, DuPont & Altman Z'-Score
-  sectionTitle('5. Marginal Costing (CVP), DuPont ROE & Altman Z\'-Score');
-  autoTable(doc, {
-    startY: y,
-    margin: { left: 40, right: 40 },
-    head: [['Analytical Metric', 'Computed Value']],
-    body: [
-      ['Contribution Margin', formatCurrency(pkg.marginalCosting.contributionMargin, sym)],
-      ['Profit-Volume (P/V) Ratio', formatPct(pkg.marginalCosting.pvRatioPct)],
-      ['Break-Even Point (Sales Value)', formatCurrency(pkg.marginalCosting.breakEvenSales, sym)],
-      ['Margin of Safety', `${formatCurrency(pkg.marginalCosting.marginOfSafetyValue, sym)} (${formatPct(pkg.marginalCosting.marginOfSafetyPct)})`],
-      ['DuPont 3-Step ROE', formatPct(pkg.duPont.roe3StepPct)],
-      ['DuPont 5-Step ROE', formatPct(pkg.duPont.roe5StepPct)],
-      ['Altman Z\'-Score', pkg.altmanZ.zScore !== null ? `${pkg.altmanZ.zScore.toFixed(2)} (${pkg.altmanZ.zone} Zone)` : 'N/A'],
+  // ---------------------------------------------------------------------------
+  // 6. MARGINAL COSTING (CVP), DUPONT ROE & ALTMAN Z'-SCORE
+  // ---------------------------------------------------------------------------
+  sectionTitle(
+    "6. Marginal Costing (CVP), DuPont ROE & Altman Z'-Score",
+    'Cost-Volume-Profit break-even analytics, structural ROE decomposition, and credit distress model'
+  );
+  const mc = pkg.marginalCosting;
+  const cvpRows = [
+    ['Total Sales (Revenue)', pdfAmt(mc.sales, pdfSym, true)],
+    ['Less: Total Variable Costs', pdfAmt(-mc.variableCosts, pdfSym, true)],
+    ['Contribution Margin', pdfAmt(mc.contributionMargin, pdfSym, true)],
+    ['Less: Total Fixed Costs', pdfAmt(-mc.fixedCosts, pdfSym, true)],
+    ['Pre-Tax Profit (EBT)', pdfAmt(mc.profit, pdfSym, true)],
+    ['Profit-Volume (P/V) Ratio', formatPct(mc.pvRatioPct)],
+    [
+      'Break-Even Point (Sales Value / Units)',
+      `${pdfAmt(mc.breakEvenSales, pdfSym, false)}${mc.breakEvenUnits !== null ? `  (${Math.round(mc.breakEvenUnits).toLocaleString('en-US')} units)` : ''}`,
     ],
-    headStyles: { fillColor: [15, 23, 42], textColor: 255, fontSize: 8.5 },
-    bodyStyles: { fontSize: 8, textColor: [30, 41, 59] },
-    columnStyles: { 1: { halign: 'right', font: 'courier' } },
-  });
-  y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 22;
+    [
+      'Margin of Safety (Value / %)',
+      `${pdfAmt(mc.marginOfSafetyValue, pdfSym, false)}  (${formatPct(mc.marginOfSafetyPct)})`,
+    ],
+    [
+      `Sales Required for Target Profit (${pdfAmt(metadata.targetProfit, pdfSym, false)})`,
+      pdfAmt(mc.salesForTargetProfit, pdfSym, false),
+    ],
+    [
+      'DuPont 3-Step ROE (Margin x Turnover x Leverage)',
+      `${formatPct(pkg.duPont.roe3StepPct)}  (${formatPct(pkg.duPont.netProfitMarginPct)} x ${pkg.duPont.assetTurnover?.toFixed(2) ?? 'N/A'}x x ${pkg.duPont.equityMultiplier?.toFixed(2) ?? 'N/A'}x)`,
+    ],
+    ['DuPont 5-Step ROE', formatPct(pkg.duPont.roe5StepPct)],
+    [
+      "Altman Z'-Score (Book-Equity Solvency Model)",
+      pkg.altmanZ.zScore !== null
+        ? `${pkg.altmanZ.zScore.toFixed(2)} (${pkg.altmanZ.zone} Zone)`
+        : 'N/A',
+    ],
+  ];
 
-  // 6. CFO Executive Commentary (if generated)
+  autoTable(doc, {
+    ...baseTableConfig,
+    startY: y,
+    head: [['Analytical Metric', 'Computed Result']],
+    body: cvpRows,
+    columnStyles: {
+      0: { cellWidth: contentWidth - 190 },
+      1: { cellWidth: 190, halign: 'right', fontStyle: 'bold', textColor: NAVY },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'head' && data.column.index === 1) {
+        data.cell.styles.halign = 'right';
+      }
+      if (data.section === 'body' && (data.row.index === 2 || data.row.index === 4)) {
+        data.cell.styles.fillColor = SUBTOTAL_BG;
+        data.cell.styles.fontStyle = 'bold';
+      }
+    },
+  });
+  y = getLastY() + 22;
+
+  // ---------------------------------------------------------------------------
+  // 7. CFO EXECUTIVE FINANCIAL COMMENTARY (IF GENERATED)
+  // ---------------------------------------------------------------------------
   if (commentary) {
-    sectionTitle('6. CFO Executive Financial Commentary');
+    sectionTitle('7. CFO Executive Financial Commentary', 'AI-synthesized board briefing grounded in computed figures');
+
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10);
-    doc.setTextColor(37, 99, 235);
-    const headlineLines = doc.splitTextToSize(commentary.headline, pageWidth - 80);
-    doc.text(headlineLines, 40, y + 6);
-    y += headlineLines.length * 13 + 10;
+    doc.setFontSize(10.5);
+    doc.setTextColor(...INDIGO);
+    const headlineLines = doc.splitTextToSize(pdfSafeText(commentary.headline), contentWidth);
+    ensureSpace(headlineLines.length * 14 + 20);
+    doc.text(headlineLines, marginX, y + 4);
+    y += headlineLines.length * 14 + 8;
 
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
-    doc.setTextColor(30, 41, 59);
-    const overviewLines = doc.splitTextToSize(commentary.executiveOverview, pageWidth - 80);
-    doc.text(overviewLines, 40, y);
+    doc.setTextColor(...SLATE_DARK);
+    const overviewLines = doc.splitTextToSize(pdfSafeText(commentary.executiveOverview), contentWidth);
+    ensureSpace(overviewLines.length * 12 + 20);
+    doc.text(overviewLines, marginX, y);
     y += overviewLines.length * 12 + 12;
 
-    autoTable(doc, {
-      startY: y,
-      margin: { left: 40, right: 40 },
-      head: [['Priority', 'Strategic Action', 'Expected Impact']],
-      body: commentary.strategicRecommendations.map((r) => [r.priority, r.action, r.expectedImpact]),
-      headStyles: { fillColor: [15, 23, 42], textColor: 255, fontSize: 8.5 },
-      bodyStyles: { fontSize: 8, textColor: [30, 41, 59] },
-    });
+    if (commentary.keyStrengths.length > 0 || commentary.redFlagsAndRisks.length > 0) {
+      const maxLen = Math.max(commentary.keyStrengths.length, commentary.redFlagsAndRisks.length);
+      const swBody = Array.from({ length: maxLen }, (_, idx) => [
+        commentary.keyStrengths[idx] ? `- ${pdfSafeText(commentary.keyStrengths[idx])}` : '',
+        commentary.redFlagsAndRisks[idx] ? `- ${pdfSafeText(commentary.redFlagsAndRisks[idx])}` : '',
+      ]);
+      autoTable(doc, {
+        ...baseTableConfig,
+        startY: y,
+        head: [['Key Financial Strengths', 'Red Flags & Risk Areas']],
+        body: swBody,
+        columnStyles: {
+          0: { cellWidth: contentWidth / 2 },
+          1: { cellWidth: contentWidth / 2 },
+        },
+      });
+      y = getLastY() + 16;
+    }
+
+    if (commentary.strategicRecommendations.length > 0) {
+      autoTable(doc, {
+        ...baseTableConfig,
+        startY: y,
+        head: [['Horizon', 'Strategic Action', 'Expected Financial Impact']],
+        body: commentary.strategicRecommendations.map((r) => [
+          pdfSafeText(r.priority),
+          pdfSafeText(r.action),
+          pdfSafeText(r.expectedImpact),
+        ]),
+        columnStyles: {
+          0: { cellWidth: 72, fontStyle: 'bold', textColor: INDIGO },
+          1: { cellWidth: (contentWidth - 72) * 0.48 },
+          2: { cellWidth: (contentWidth - 72) * 0.52 },
+        },
+      });
+    }
   }
 
-  doc.save(`${safeFileSlug(metadata.companyName)}-ifrs18-executive-report.pdf`);
+  // ---------------------------------------------------------------------------
+  // RUNNING FOOTER WITH PAGE NUMBERS ON EVERY PAGE
+  // ---------------------------------------------------------------------------
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    doc.setDrawColor(...BORDER);
+    doc.setLineWidth(0.5);
+    doc.line(marginX, pageHeight - 32, pageWidth - marginX, pageHeight - 32);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(...SLATE_MUTED);
+    doc.text(
+      pdfSafeText(`FinLens AI  |  ${metadata.companyName}  |  IFRS 18 & IAS 7 Financial Report (${metadata.currencyCode})`),
+      marginX,
+      pageHeight - 20
+    );
+    doc.text(`Page ${p} of ${totalPages}`, pageWidth - marginX, pageHeight - 20, { align: 'right' });
+  }
+
+  return doc;
+}
+
+export function exportExecutivePdfReport(params: {
+  metadata: CompanyMetadata;
+  pkg: ComputedFinancialPackage;
+  commentary: ExecutiveCommentary | null;
+}): void {
+  const doc = buildExecutivePdfDocument(params);
+  doc.save(`${safeFileSlug(params.metadata.companyName)}-ifrs18-executive-report.pdf`);
 }
 
 // =============================================================================
